@@ -234,6 +234,7 @@ pub(crate) struct Shared<E: Render> {
     pub(crate) checkpoint: Option<Box<dyn crate::Checkpoint>>,
     pub(crate) events: Box<dyn Events>,
     pub(crate) page_limit: usize,
+    pub(crate) stream_buffer: usize,
     pub(crate) base: Box<str>,
     sign_in: Option<Box<str>>,
     challenge: Box<str>,
@@ -242,6 +243,16 @@ pub(crate) struct Shared<E: Render> {
     pub(crate) csrf: Option<csrf_sec::Csrf>,
     pub(crate) redirect_hosts: Vec<Box<str>>,
     compression: Option<Compression>,
+}
+
+/// The settled start of a streamed body.
+enum First {
+    /// `HEAD`: the fields only.
+    Head,
+    /// The reader had nothing.
+    Empty,
+    /// The first part, in the reading's buffer.
+    Part(crate::body::Reading, usize),
 }
 
 /// Where a reply is going: the request's envelope, and whether security
@@ -421,6 +432,7 @@ pub struct Builder<G: Gate, E: Render = NoRender> {
     checkpoint: Option<Box<dyn crate::Checkpoint>>,
     events: Box<dyn Events>,
     page_limit: usize,
+    stream_buffer: usize,
     sign_in: Option<String>,
     challenge: String,
     wipe: bool,
@@ -446,6 +458,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
             checkpoint: None,
             events: Box::new(NoEvents),
             page_limit: DEFAULT_PAGE_LIMIT,
+            stream_buffer: crate::DEFAULT_STREAM_BUFFER,
             sign_in: None,
             challenge: "Session".into(),
             wipe: false,
@@ -994,6 +1007,21 @@ impl<G: Gate, E: Render> Builder<G, E> {
         self
     }
 
+    /// The buffer each reply sent with [`Context::stream`] reads into
+    /// (default [`DEFAULT_STREAM_BUFFER`](crate::DEFAULT_STREAM_BUFFER),
+    /// 64 KiB; 1 KiB to 16 MiB). It is also the most one part of such a
+    /// reply carries, so it bounds the memory each download holds.
+    ///
+    /// ```
+    /// let app = web_net::App::builder().stream_buffer(256 << 10).build()?;
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn stream_buffer(mut self, bytes: usize) -> Self {
+        self.stream_buffer = bytes;
+        self
+    }
+
     /// Zero the reply buffers web-net reuses after every request, so one
     /// visitor's page never lingers in memory another request reuses. Costs
     /// one pass over the bytes written.
@@ -1078,6 +1106,12 @@ impl<G: Gate, E: Render> Builder<G, E> {
             if !is_local_target(s) {
                 problem("sign_in", format!("'{s}' is not a site-relative path"));
             }
+        }
+        if !(1 << 10..=16 << 20).contains(&self.stream_buffer) {
+            problem(
+                "stream_buffer",
+                "the stream buffer must be between 1 KiB and 16 MiB".into(),
+            );
         }
         if self.challenge.is_empty() || !self.challenge.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             problem("www_authenticate", "the value must be visible ASCII".into());
@@ -1311,6 +1345,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
                 checkpoint: self.checkpoint,
                 events: self.events,
                 page_limit: self.page_limit,
+                stream_buffer: self.stream_buffer,
                 base: base.into(),
                 sign_in: self.sign_in.map(Into::into),
                 challenge: self.challenge.into(),
@@ -1376,6 +1411,7 @@ impl<G: Gate> Builder<G, NoRender> {
         b.checkpoint = self.checkpoint;
         b.events = self.events;
         b.page_limit = self.page_limit;
+        b.stream_buffer = self.stream_buffer;
         b.sign_in = self.sign_in;
         b.challenge = self.challenge;
         b.wipe = self.wipe;
@@ -1559,6 +1595,11 @@ impl<G: Gate, E: Render> App<G, E> {
             self.run(req, env, who, reply, &mut report)
         })) {
             Ok(outcome) => report.outcome = outcome,
+            Err(_) if reply.parts().is_streamed() => {
+                // The head has left: no page can follow it.
+                self.event(EventKind::Panicked, env, None, 500, "body.panic", None);
+                report.outcome = assets::ABORT;
+            }
             Err(_) => {
                 *reply.parts_mut() = Default::default();
                 report = Served {
@@ -1660,6 +1701,150 @@ impl<G: Gate, E: Render> App<G, E> {
             }
         }
         first.map_or(Ok(()), Err)
+    }
+
+    /// Settles a handler's streamed body: the range, the `HEAD` case, the
+    /// whole-body case over HTTP/2, and the first part. `Ok(None)` when the
+    /// reply needs no stream (`HEAD`, 416, or a body now in `out.body`).
+    #[allow(clippy::type_complexity)]
+    fn prepare_stream(
+        &self,
+        body: crate::Body,
+        http: &HttpRequest<'_>,
+        at: At<'_>,
+        route: Option<&str>,
+        out: &mut Out,
+    ) -> std::result::Result<Option<First>, (u16, &'static str, Option<std::io::Error>)> {
+        use crate::body::{Part, Plan, Reading};
+        let get = http.method() == Method::Get;
+        let plan = crate::body::plan(
+            &body,
+            get,
+            http.header("range"),
+            http.header("if-range"),
+            out.get("etag"),
+        );
+        if body.seekable() {
+            out.header("accept-ranges", b"bytes");
+        }
+        let (start, remaining) = match plan {
+            Plan::Whole => (0, body.len()),
+            Plan::Range(a, b) => {
+                out.status = 206;
+                let total = body.len().unwrap_or(0);
+                out.header("content-range", format!("bytes {a}-{b}/{total}").as_bytes());
+                (a, Some(b - a + 1))
+            }
+            Plan::Unsatisfiable(len) => {
+                out.status = 416;
+                out.header("content-range", format!("bytes */{len}").as_bytes());
+                return Ok(None);
+            }
+        };
+        let head = http.method() == Method::Head;
+        if !head && !self.streams.room() {
+            return Err((503, "body.busy", None));
+        }
+        let route = route.unwrap_or("");
+        let mut reading = Reading::new(body, start, remaining, self.shared.stream_buffer, route)
+            .map_err(|e| (500, "body.read", Some(e)))?;
+        if head {
+            return Ok(Some(First::Head));
+        }
+        if speaks_h2(at.env) {
+            // serve-net sends no reply in parts over HTTP/2 yet: the body
+            // goes whole, up to the same limit as files.
+            out.body.clear();
+            loop {
+                match reading.fill() {
+                    Ok(Part::Data(n)) => {
+                        if out.body.len() + n > assets::WHOLE_LIMIT as usize {
+                            out.body.clear();
+                            return Err((500, "body.too_large_for_h2", None));
+                        }
+                        out.body.extend_from_slice(reading.bytes(n));
+                    }
+                    Ok(Part::End) => return Ok(None),
+                    Ok(Part::Short) => return Err((500, "body.short", None)),
+                    Err(e) => return Err((500, "body.read", Some(e))),
+                }
+            }
+        }
+        match reading.fill() {
+            Ok(Part::Data(n)) => Ok(Some(First::Part(reading, n))),
+            Ok(Part::End) => Ok(Some(First::Empty)),
+            Ok(Part::Short) => Err((500, "body.short", None)),
+            Err(e) => Err((500, "body.read", Some(e))),
+        }
+    }
+
+    /// Sends the first part of a streamed body and follows the rest.
+    fn start_stream(&self, first: First, env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        match first {
+            First::Head | First::Empty => {
+                reply.stream();
+                Outcome::Done
+            }
+            First::Part(reading, n) => {
+                reply.stream().send(reading.bytes(n));
+                if reading.done() {
+                    return Outcome::Done;
+                }
+                let key = (env.connection().get(), env.seq().get());
+                self.streams.keep(key, assets::Ongoing::Reader(reading));
+                Outcome::More
+            }
+        }
+    }
+
+    /// A later part of a reply in parts.
+    fn next_part(&self, env: &Envelope, reply: &mut HttpReply) -> Outcome {
+        use crate::body::Part;
+        let key = (env.connection().get(), env.seq().get());
+        match self.streams.take(key) {
+            Some(assets::Ongoing::File(stream)) => {
+                assets::next_part(&self.streams, key, stream, reply)
+            }
+            Some(assets::Ongoing::Reader(mut reading)) => match reading.fill() {
+                Ok(Part::Data(n)) => {
+                    reply.stream().send(reading.bytes(n));
+                    if reading.done() {
+                        return Outcome::Done;
+                    }
+                    self.streams.keep(key, assets::Ongoing::Reader(reading));
+                    Outcome::More
+                }
+                Ok(Part::End) => {
+                    reply.stream();
+                    Outcome::Done
+                }
+                Ok(Part::Short) => {
+                    self.event(
+                        EventKind::Failed,
+                        env,
+                        Some(&reading.route),
+                        500,
+                        "body.short",
+                        None,
+                    );
+                    assets::ABORT
+                }
+                Err(e) => {
+                    self.event(
+                        EventKind::Failed,
+                        env,
+                        Some(&reading.route),
+                        500,
+                        "body.read",
+                        Some(&e),
+                    );
+                    assets::ABORT
+                }
+            },
+            // The record is gone: end the connection rather than send
+            // anything else inside this reply.
+            None => assets::ABORT,
+        }
     }
 
     /// What a request held once it is over, for `HttpService::done`.
@@ -1803,6 +1988,11 @@ impl<G: Gate, E: Render> App<G, E> {
         reply: &mut HttpReply,
         report: &mut Served,
     ) -> Outcome {
+        // A later part of a reply in parts: its file or its reader, or the
+        // end of the connection; never another reply inside this one.
+        if reply.parts().is_streamed() {
+            return self.next_part(env, reply);
+        }
         let method = http.method();
         let raw_path = http.path();
         let authority = http.head().authority();
@@ -2152,17 +2342,6 @@ impl<G: Gate, E: Render> App<G, E> {
             return Some(Outcome::Done);
         }
         let key = (at.env.connection().get(), at.env.seq().get());
-        if let Some(stream) = self.streams.take(key) {
-            // A later part of a large file: the file found for the first
-            // part, unchanged, or the end of the connection; never another
-            // reply inside this one.
-            return Some(assets::next_part(&self.streams, key, stream, reply));
-        }
-        if reply.parts().is_streamed() {
-            // A later part whose record is gone: end the connection rather
-            // than start the file again inside the reply.
-            return Some(assets::ABORT);
-        }
         let found = assets::find(assets, rel, http.header("accept-encoding"));
         let Some(found) = found else {
             self.refuse(
@@ -2290,6 +2469,26 @@ impl<G: Gate, E: Render> App<G, E> {
         };
         match result {
             Ok(Ok(())) if !out.invalid => {
+                // A body from a reader: the range it sends and its first part
+                // are settled before any field is written, so a reader that
+                // fails at once still gets a clean error page.
+                let mut reading = None;
+                if let Some(body) = out.stream.take() {
+                    match self.prepare_stream(body, http, at, route, out) {
+                        Ok(r) => reading = r,
+                        Err((status, code, source)) => {
+                            out.reset();
+                            let src = source
+                                .as_ref()
+                                .map(|e| e as &(dyn std::error::Error + 'static));
+                            self.refuse(status, code, EventKind::Failed, route, src, at, reply);
+                            if status == 503 {
+                                reply.header("retry-after", "5");
+                            }
+                            return Outcome::Done;
+                        }
+                    }
+                }
                 // A handler that sets the gate's cookie itself (a new session
                 // after sign-in) replaces it: the gate's is not sent.
                 if gate_cookie.is_some_and(|c| out.sets_cookie(c)) {
@@ -2316,7 +2515,7 @@ impl<G: Gate, E: Render> App<G, E> {
                         out.header("cache-control", v.as_bytes());
                     }
                 }
-                if let Some(c) = self.shared.compression {
+                if let Some(c) = self.shared.compression.filter(|_| reading.is_none()) {
                     compress(c, http.header("accept-encoding"), out);
                 }
                 *cacheable = match entry.cache {
@@ -2351,6 +2550,9 @@ impl<G: Gate, E: Render> App<G, E> {
                     cors.actual(http.header("origin"), reply);
                 }
                 self.secure(reply, at.tls, |n| out.has(n));
+                if let Some(first) = reading {
+                    return self.start_stream(first, at.env, reply);
+                }
                 reply.body(&out.body);
                 Outcome::Done
             }

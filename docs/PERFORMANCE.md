@@ -52,6 +52,23 @@ Run it with:
 cargo bench --bench assets
 ```
 
+## Streamed bodies
+
+`benches/stream.rs` serves a 100 MB file with `cx.stream` and
+`Body::from_seekable` over real sockets on loopback, one download and then
+64 at once, with a counting allocator recording the peak heap above the
+starting point (the client threads read into stack buffers, so the count is
+the server's). Taken 2026-12-03 on the shared Windows machine, three runs:
+
+| Downloads at once | Time | Throughput | Peak heap | Per download |
+|---|---|---|---|---|
+| 1 | 0.04 s | about 2.3 GB/s | 0.3 MiB | 349 KiB |
+| 64 (6.4 GB in all) | 0.76 to 0.90 s | 7.1 to 8.4 GB/s | 19.4 to 19.6 MiB | 310 to 314 KiB |
+
+Memory per download is the same at one and at 64: the 64 KiB read buffer
+plus serve-net's connection and output buffers, never the file. Run it with
+`cargo bench --bench stream`.
+
 ## Open
 
 - A quiet rerun on Linux, with the per-step split (site, path, lookup, context, finish) the plan's cost table estimates.
