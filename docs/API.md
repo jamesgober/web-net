@@ -18,7 +18,7 @@
 </div>
 <br>
 
-A task-oriented tour of the 0.12 API, with every public item. The rustdoc
+A task-oriented tour of the 0.13 API, with every public item. The rustdoc
 on [docs.rs](https://docs.rs/web-net) has the same items one by one; every
 example here is compiled and run as a doctest, so this page cannot drift
 from the code. The design and its reasons are in
@@ -54,13 +54,13 @@ from the code. The design and its reasons are in
 
 ```toml
 [dependencies]
-web-net = "0.12"
+web-net = "0.13"
 # For multipart uploads to temporary files:
-# web-net = { version = "0.12", features = ["uploads"] }
+# web-net = { version = "0.13", features = ["uploads"] }
 ```
 
 web-net runs on serve-net. `App::listen` starts a server with serve-net's
-defaults, so most sites need no other dependency; add `serve-net = "0.9"`
+defaults, so most sites need no other dependency; add `serve-net = "0.10"`
 for TLS, several listeners, other limits, or `serve_net::testing` in tests.
 
 ## A site in five lines
@@ -589,10 +589,9 @@ assert!(text.contains("content-range: bytes 999900-999999/1000000"));
 | `Context::stream(status, content_type, body)` | the reply; the last writer a handler calls wins |
 | `Builder::stream_buffer(bytes)` | the buffer each such reply reads into, 1 KiB to 16 MiB (`DEFAULT_STREAM_BUFFER`, 64 KiB) |
 
-- **Framing**: the body goes out chunked. serve-net 0.9 has no reply in
-  parts with a declared length, so a streamed body carries no
-  `Content-Length` yet (a `206` carries the total in `Content-Range`). It
-  will once serve-net offers one, with no change to this API.
+- **Framing**: a body of known length carries `Content-Length` (for a
+  `206`, the length of the range); one of unknown length goes out chunked.
+  The same holds over HTTP/1.1 and HTTP/2.
 - **Failures**: the first read happens before anything is sent, so a reader
   that fails at once gives the 500 page. A reader that fails later, or ends
   before the length it promised, ends the connection: the client sees a
@@ -601,9 +600,8 @@ assert!(text.contains("content-range: bytes 999900-999999/1000000"));
 - **Clients that leave**: serve-net's `done` drops the reader and frees its
   buffer; a wrapper in front forwards `done` (see
   [One request from a front](#one-request-from-a-front)).
-- **`HEAD`** sends the fields only. Over HTTP/2, which serve-net 0.9 cannot
-  send in parts, the body goes whole up to 16 MiB and a longer one is a 500
-  (`body.too_large_for_h2`).
+- **`HEAD`** sends the fields only, with `Content-Length` when the length
+  is known; the reader is never read.
 - **Where the reader runs**: on the worker serving the connection. Read
   from files or memory; a slow source holds that worker.
 - At most 16,384 replies in parts (files and streams together) run at once
@@ -647,17 +645,12 @@ short names are refused).
   a rewrite of the same size within the file system's time granularity (two
   seconds on FAT, coarse on some network shares) keeps the tag. Files whose
   names change with their content avoid that.
-- Over HTTP/2 serve-net cannot send a reply in parts yet, so there a file
-  up to 16 MiB goes whole (HEAD too) and a larger one is refused with 500
-  `assets.too_large_for_h2`. HTTP/2 is recognised by the TLS protocol
-  (`h2`); behind a proxy that speaks HTTP/2 with prior knowledge it cannot
-  be seen, and serve-net refuses the reply in parts itself.
-- A file over 1 MiB goes out in 256 KiB parts, chunked: serve-net has no
-  stream with a declared length yet, so it carries no `Content-Length`
-  (HEAD included). Each part checks the file is the one the first part
-  found; a change ends the connection, never with other bytes. At most
-  16,384 such replies run at once per application; past that a new one is
-  503 with `Retry-After`.
+- A file over 1 MiB goes out in 256 KiB parts with its `Content-Length`
+  (HEAD included), over HTTP/1.1 and HTTP/2 alike. Each part checks the
+  file is the one the first part found; a change ends the connection (on
+  HTTP/2, the stream), never with other bytes. At most 16,384 such replies
+  run at once per application; past that a new one is 503 with
+  `Retry-After`.
 
 ## Headers, caching, compression, CORS
 
@@ -873,7 +866,7 @@ assert_eq!(problems.problems().len(), 2);
 Codes web-net reports: `url.*` (as `UrlError::code`), `host.unknown`,
 `site.outside_base`, `route.none`, `route.param`, `route.no_param`,
 `assets.none`, `assets.unreadable`, `assets.busy` (503), `body.read`,
-`body.short`, `body.panic`, `body.busy` (503), `body.too_large_for_h2`, `cors.denied`,
+`body.short`, `body.panic`, `body.busy` (503), `cors.denied`,
 `method.not_allowed`, `method.unknown`, `query.duplicate`, `query.invalid`,
 `url.not_local`, `redirect.not_local`, `redirect.not_allowed`,
 `redirect.status`, `render.no_engine`, `render.no_template`,

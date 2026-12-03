@@ -90,16 +90,16 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-web-net = "0.12"
+web-net = "0.13"
 
 # Multipart uploads to temporary files:
-web-net = { version = "0.12", features = ["uploads"] }
+web-net = { version = "0.13", features = ["uploads"] }
 ```
 
 **Feature recommendations**:
 - **Most sites**: the default features.
 - **File uploads**: `uploads` (form-net's file store).
-- **TLS, several listeners, or custom limits**: add `serve-net = "0.9"` and serve the app with `serve_net::Server::builder()`.
+- **TLS, several listeners, or custom limits**: add `serve-net = "0.10"` and serve the app with `serve_net::Server::builder()`.
 
 ---
 
@@ -173,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## **Status: Beta**
 
-**Current Version:** `0.12.0`, beta.
+**Current Version:** `0.13.0`, beta.
 **Target:** `1.0.0`, after a site has run on web-net in production (`dev/READINESS-1.0.md`).
 
 **What's complete**:
@@ -181,11 +181,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Gates, hooks, and handlers** - access declared per route and group, CSRF on every unsafe method.
 - **Forms, uploads, cookies, files** - through form-net, cookie-net, and the built-in static file server.
 - **Rendering and errors** - the `Render` trait, error pages from the engine or built in, events for every outcome.
-- **HTTP/1.1 and HTTP/2** - over serve-net 0.9; over HTTP/2, static files up to 16 MiB go whole until serve-net can send a reply in parts there.
+- **HTTP/1.1 and HTTP/2** - over serve-net 0.10; large files and streamed bodies go out in parts on both, with `Content-Length` when the length is known.
 
 **What's planned before 1.0**:
 - A site in production on web-net for two weeks.
-- Large files over HTTP/2 in parts, and a `Content-Length` on large files, once serve-net offers both.
 - Benchmarks on a quiet machine.
 
 **Performance**: the warm request path allocates nothing, and web-net adds about a microsecond of its own work per request with the default security headers. Figures and method in `docs/PERFORMANCE.md`; they were taken on a shared machine and are fit for comparing cases, not as absolute numbers.
@@ -248,7 +247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Edition**: 2024
 - **MSRV Policy**: once `v1.0.0` ships, the MSRV stays within the last 12 stable Rust releases
 - **API Stability**: pre-1.0; minor versions may break, each with a migration note
-- **serve-net**: 0.9; code that names serve-net types beside web-net uses the same version
+- **serve-net**: 0.10; code that names serve-net types beside web-net uses the same version
 
 ### **Development Setup**
 ```bash

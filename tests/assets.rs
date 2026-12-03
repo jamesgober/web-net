@@ -315,8 +315,8 @@ fn test_symlink_out_of_the_root_is_refused() {
 }
 
 /// Sends one request on a test connection and returns the status and the
-/// body with chunked framing removed (`TestReply` reads only length-framed
-/// bodies).
+/// body of a large file, which declares its length (`TestReply` reads
+/// small replies only).
 fn raw(app: App, head: &str) -> (u16, Vec<u8>) {
     let mut conn = serve_net::testing::TestConnection::new(app);
     let mut out = Vec::new();
@@ -329,26 +329,15 @@ fn raw(app: App, head: &str) -> (u16, Vec<u8>) {
         .unwrap()
         .to_ascii_lowercase();
     let status: u16 = head_text[9..12].parse().unwrap();
-    assert!(
-        head_text.contains("transfer-encoding: chunked"),
-        "{head_text}"
-    );
-    let mut body = Vec::new();
-    let mut rest = &out[end + 4..];
-    loop {
-        let line_end = rest
-            .windows(2)
-            .position(|w| w == b"\r\n")
-            .expect("a chunk size line");
-        let size =
-            usize::from_str_radix(std::str::from_utf8(&rest[..line_end]).unwrap(), 16).unwrap();
-        rest = &rest[line_end + 2..];
-        if size == 0 {
-            break;
-        }
-        body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
-    }
+    assert!(!head_text.contains("transfer-encoding"), "{head_text}");
+    let len: usize = head_text
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .expect("a declared length")
+        .parse()
+        .unwrap();
+    let body = out[end + 4..].to_vec();
+    assert_eq!(body.len(), len, "the body is the length declared");
     (status, body)
 }
 

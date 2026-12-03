@@ -17,7 +17,7 @@ fn data(len: usize) -> Vec<u8> {
 }
 
 /// One request on a test connection: status, head (lower case), body with
-/// chunked framing removed, and whether the body ended cleanly.
+/// its framing removed, and whether the body ended cleanly.
 fn send(app: App, raw: &str) -> (u16, String, Vec<u8>, bool) {
     let mut conn = TestConnection::new(app);
     let mut out = Vec::new();
@@ -28,12 +28,26 @@ fn send(app: App, raw: &str) -> (u16, String, Vec<u8>, bool) {
         .expect("a head");
     let head = String::from_utf8_lossy(&out[..end]).to_ascii_lowercase();
     let status: u16 = head[9..12].parse().unwrap();
-    let rest = &out[end + 4..];
-    if !head.contains("transfer-encoding: chunked") {
-        return (status, head, rest.to_vec(), true);
-    }
-    let (body, clean) = dechunk(rest);
+    let (body, clean) = unframe(&head, &out[end + 4..]);
     (status, head, body, clean)
+}
+
+/// The body after a head: by its declared length (whole when every byte
+/// came), chunked, or what is there.
+fn unframe(head: &str, rest: &[u8]) -> (Vec<u8>, bool) {
+    if head.contains("transfer-encoding: chunked") {
+        return dechunk(rest);
+    }
+    match head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+    {
+        Some(len) => (
+            rest.to_vec(),
+            rest.len() == len.trim().parse::<usize>().unwrap(),
+        ),
+        None => (rest.to_vec(), true),
+    }
 }
 
 fn dechunk(mut rest: &[u8]) -> (Vec<u8>, bool) {
@@ -109,6 +123,26 @@ fn test_whole_body_in_parts_through_a_small_buffer() {
 }
 
 #[test]
+fn test_known_length_is_declared_unknown_is_chunked() {
+    for make in [seekable as fn() -> Body, plain_known] {
+        let log = Arc::new(Log::default());
+        let (_, head, _, _) = send(
+            app_with(&log, 4 << 10, make),
+            "GET /f HTTP/1.1\r\nHost: localhost",
+        );
+        assert!(head.contains("content-length: 300000"), "{head}");
+        assert!(!head.contains("transfer-encoding"), "{head}");
+    }
+    let log = Arc::new(Log::default());
+    let (_, head, _, _) = send(
+        app_with(&log, 4 << 10, plain_unknown),
+        "GET /f HTTP/1.1\r\nHost: localhost",
+    );
+    assert!(head.contains("transfer-encoding: chunked"), "{head}");
+    assert!(!head.contains("content-length"), "{head}");
+}
+
+#[test]
 fn test_head_sends_fields_only() {
     let log = Arc::new(Log::default());
     let (status, head, body, _) = send(
@@ -117,6 +151,7 @@ fn test_head_sends_fields_only() {
     );
     assert_eq!(status, 200);
     assert!(head.contains("accept-ranges: bytes"));
+    assert!(head.contains("content-length: 300000"), "{head}");
     assert!(body.is_empty());
 }
 
@@ -133,6 +168,7 @@ fn test_one_range_and_its_edges() {
         head.contains("content-range: bytes 100000-199999/300000"),
         "{head}"
     );
+    assert!(head.contains("content-length: 100000"), "{head}");
     assert!(clean && body == all[100_000..200_000]);
 
     let (status, _, body, _) = send(
@@ -424,8 +460,10 @@ fn test_slow_reader_still_delivers_everything() {
     let mut raw = Vec::new();
     s.read_to_end(&mut raw).unwrap();
     let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let (body, clean) = dechunk(&raw[end + 4..]);
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let (body, clean) = unframe(&head, &raw[end + 4..]);
     served.running.drain(Duration::from_secs(2));
+    assert!(head.contains(&format!("content-length: {len}")), "{head}");
     assert!(clean);
     assert_eq!(body.len() as u64, len);
 }

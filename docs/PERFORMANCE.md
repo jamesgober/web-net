@@ -73,4 +73,4 @@ plus serve-net's connection and output buffers, never the file. Run it with
 
 - A quiet rerun on Linux, with the per-step split (site, path, lookup, context, finish) the plan's cost table estimates.
 - The held reply's one copy into serve-net (PLAN O-4): goes when serve-net hands out its body buffer.
-- A file-backed body from serve-net (sendfile, TransmitFile) for large files, and a declared length so they carry `Content-Length` (PLAN O-9).
+- A file-backed body from serve-net (sendfile, TransmitFile) for large files.

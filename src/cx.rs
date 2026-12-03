@@ -789,8 +789,9 @@ impl<'r, I, E: Render> Context<'r, I, E> {
     /// buffer per reply, never whole in memory. A slow client holds back the
     /// reader; a client that leaves stops it.
     ///
-    /// The body goes out chunked, after the handler returns and every
-    /// field it set. The first read happens before anything is sent, so a
+    /// The body goes out after the handler returns and every field it set,
+    /// with `Content-Length` when its length is known and chunked when it
+    /// is not. The first read happens before anything is sent, so a
     /// reader that fails at once gives a 500 page; one that fails later
     /// ends the connection (no status can follow a body already started)
     /// and the failure is reported to the events as `body.read`. A reader
