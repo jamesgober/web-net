@@ -13,6 +13,26 @@
 
 ---
 
+## [0.13.0] - 2026-12-03
+
+Downloads with their length, and in parts over HTTP/2.
+
+### Changed
+
+- serve-net 0.10. Code that names serve-net types beside web-net moves to
+  `serve-net = "0.10"` with it.
+- A streamed body of known length (`Body::from_seekable`, or
+  `Body::from_reader` with a length) and a large static file now carry
+  `Content-Length`, `HEAD` and ranges included, so clients show progress
+  and the connection is reused after them. A body of unknown length is
+  still chunked.
+- Over HTTP/2, large files and streamed bodies go out in parts with flow
+  control, like HTTP/1.1. The 16 MiB limit for whole bodies there is gone,
+  and so are the `assets.too_large_for_h2` and `body.too_large_for_h2`
+  refusals.
+
+---
+
 ## [0.12.0] - 2026-12-03
 
 Streaming reply bodies.
@@ -533,7 +553,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/jamesgober/web-net/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jamesgober/web-net/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/jamesgober/web-net/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/jamesgober/web-net/compare/v0.10.0...v0.10.1

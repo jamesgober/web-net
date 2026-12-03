@@ -32,10 +32,6 @@ use crate::url;
 /// ```
 pub const INLINE_LIMIT: u64 = 1 << 20;
 
-/// On a connection that cannot send a reply in parts (HTTP/2 in serve-net
-/// 0.9), files up to this size go whole; larger ones are refused.
-pub(crate) const WHOLE_LIMIT: u64 = 16 << 20;
-
 /// The size of one part of a file sent in parts.
 const PART: usize = 256 << 10;
 
@@ -139,7 +135,7 @@ pub(crate) fn next_part(
     stream: Stream,
     reply: &mut HttpReply,
 ) -> Outcome {
-    let sent = reply.stream().sent();
+    let sent = reply.stream_sized(stream.total).sent();
     let outcome = send_part(&stream, sent, reply);
     if outcome == Outcome::More {
         streams.keep(key, Ongoing::File(stream));
@@ -615,20 +611,15 @@ pub(crate) enum Unserved {
     Unreadable,
     /// The application follows [`MAX_STREAMS`] large replies already: 503.
     Busy,
-    /// Over [`WHOLE_LIMIT`] on a connection that cannot send it in parts:
-    /// 500.
-    TooLargeWhole,
 }
 
-/// Answers a request for a file. `parts` says whether the connection can
-/// send a reply in parts (HTTP/1.x); without it a file goes whole, up to
-/// [`WHOLE_LIMIT`].
+/// Answers a request for a file: small ones whole, large ones in parts
+/// with their length declared.
 pub(crate) fn serve(
     assets: &Assets,
     found: &Found<'_>,
     streams: &Streams,
     key: StreamKey,
-    parts: bool,
     req: &HttpRequest<'_>,
     reply: &mut HttpReply,
 ) -> Result<Outcome, Unserved> {
@@ -723,8 +714,7 @@ pub(crate) fn serve(
         reply.body(&bytes[from..from + len as usize]);
         return Ok(Outcome::Done);
     }
-    let whole = if parts { INLINE_LIMIT } else { WHOLE_LIMIT };
-    if len <= whole {
+    if len <= INLINE_LIMIT {
         return PART_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             read_into(&stream, start, len as usize, &mut buf).ok_or(Unserved::Unreadable)?;
@@ -745,14 +735,11 @@ pub(crate) fn serve(
             Ok(Outcome::Done)
         });
     }
-    if !parts {
-        return Err(Unserved::TooLargeWhole);
-    }
     // Large: the file must open and still be what was found.
     open_same(&stream).ok_or(Unserved::Unreadable)?;
     if req.method() == Method::Head {
         fields(reply);
-        reply.stream();
+        reply.stream_sized(len);
         return Ok(Outcome::Done);
     }
     // Sent in parts: serve-net calls again for each part, with the same
@@ -779,7 +766,7 @@ fn send_part(stream: &Stream, sent: u64, reply: &mut HttpReply) -> Outcome {
         if read_into(stream, stream.start + sent, want, &mut buf).is_none() {
             return ABORT;
         }
-        reply.stream().send(&buf);
+        reply.stream_sized(stream.total).send(&buf);
         if sent + want as u64 >= stream.total {
             Outcome::Done
         } else {
@@ -884,31 +871,33 @@ mod tests {
         }
     }
 
-    /// Serves one mount as an HTTP/2 connection would: no replies in parts.
-    struct Whole {
+    /// Serves one mount, following its replies in parts.
+    struct Files {
         assets: Assets,
         streams: Streams,
     }
 
-    impl serve_net::HttpService for Whole {
+    impl serve_net::HttpService for Files {
         fn call(
             &self,
             req: &HttpRequest<'_>,
             env: &serve_net::Envelope,
             reply: &mut HttpReply,
         ) -> Outcome {
-            let rel = self.assets.strip(req.path()).unwrap_or("/");
             let key = (env.connection().get(), env.seq().get());
+            if reply.parts().is_streamed() {
+                return match self.streams.take(key) {
+                    Some(Ongoing::File(stream)) => next_part(&self.streams, key, stream, reply),
+                    _ => ABORT,
+                };
+            }
+            let rel = self.assets.strip(req.path()).unwrap_or("/");
             let Some(found) = find(&self.assets, rel, None) else {
                 reply.status(404);
                 return Outcome::Done;
             };
-            match serve(&self.assets, &found, &self.streams, key, false, req, reply) {
+            match serve(&self.assets, &found, &self.streams, key, req, reply) {
                 Ok(outcome) => outcome,
-                Err(Unserved::TooLargeWhole) => {
-                    reply.status(500).header("x-why", "too-large");
-                    Outcome::Done
-                }
                 Err(_) => {
                     reply.status(500);
                     Outcome::Done
@@ -918,17 +907,16 @@ mod tests {
     }
 
     #[test]
-    fn test_without_parts_large_files_go_whole_up_to_the_limit() {
-        let dir = std::env::temp_dir().join(format!("web-net-whole-{}", std::process::id()));
+    fn test_large_files_declare_their_length() {
+        let dir = std::env::temp_dir().join(format!("web-net-sized-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let big: Vec<u8> = (0..(3 << 20) + 7).map(|i| (i % 253) as u8).collect();
         std::fs::write(dir.join("big.bin"), &big).unwrap();
-        std::fs::write(dir.join("huge.bin"), vec![1u8; (WHOLE_LIMIT + 1) as usize]).unwrap();
         let mut assets = Assets::new("/s", &dir);
         assets.root = std::fs::canonicalize(&dir).unwrap();
         // serve-net's `respond` reads small replies only: parse the raw reply.
         let send = |raw: &str| {
-            let mut conn = serve_net::testing::TestConnection::new(Whole {
+            let mut conn = serve_net::testing::TestConnection::new(Files {
                 assets: assets.clone(),
                 streams: Streams::default(),
             });
@@ -948,29 +936,25 @@ mod tests {
                 status,
                 field("content-length"),
                 field("transfer-encoding"),
-                field("x-why"),
                 out[end + 4..].to_vec(),
             )
         };
 
-        let (status, length, chunked, _, body) = send("GET /s/big.bin HTTP/1.1\r\nHost: a\r\n\r\n");
-        assert_eq!((status, chunked), (200, None), "whole, not chunked");
+        let (status, length, chunked, body) = send("GET /s/big.bin HTTP/1.1\r\nHost: a\r\n\r\n");
+        assert_eq!((status, chunked), (200, None), "sized, not chunked");
         assert_eq!(length, Some(big.len().to_string()));
         assert!(body == big);
 
-        let (status, _, _, _, body) =
-            send("GET /s/big.bin HTTP/1.1\r\nHost: a\r\nRange: bytes=1048570-2097160\r\n\r\n");
-        assert_eq!(status, 206);
-        assert!(body == big[1_048_570..=2_097_160]);
+        let (status, length, chunked, body) =
+            send("GET /s/big.bin HTTP/1.1\r\nHost: a\r\nRange: bytes=10-2097160\r\n\r\n");
+        assert_eq!((status, chunked), (206, None));
+        assert_eq!(length, Some((2_097_160 - 10 + 1).to_string()));
+        assert!(body == big[10..=2_097_160]);
 
-        let (status, length, chunked, _, body) =
-            send("HEAD /s/big.bin HTTP/1.1\r\nHost: a\r\n\r\n");
+        let (status, length, chunked, body) = send("HEAD /s/big.bin HTTP/1.1\r\nHost: a\r\n\r\n");
         assert_eq!((status, chunked), (200, None));
         assert_eq!(length, Some(big.len().to_string()));
         assert!(body.is_empty());
-
-        let (status, _, _, why, _) = send("GET /s/huge.bin HTTP/1.1\r\nHost: a\r\n\r\n");
-        assert_eq!((status, why.as_deref()), (500, Some("too-large")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

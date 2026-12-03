@@ -33,34 +33,26 @@ fn read_head(s: &mut TcpStream) -> Vec<u8> {
     head
 }
 
-/// A chunked body, and whether it ended with the terminating chunk.
-fn read_chunked(s: &mut TcpStream) -> (Vec<u8>, bool) {
-    let mut body = Vec::new();
-    loop {
-        let mut line = Vec::new();
-        let mut b = [0u8; 1];
-        loop {
-            if s.read(&mut b).unwrap_or(0) == 0 {
-                return (body, false);
-            }
-            line.push(b[0]);
-            if line.ends_with(b"\r\n") {
-                break;
-            }
+/// A body of the length the head declares, and whether all of it came.
+fn read_sized(s: &mut TcpStream, head: &[u8]) -> (Vec<u8>, bool) {
+    let head = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .expect("a declared length")
+        .trim()
+        .parse()
+        .unwrap();
+    let mut body = Vec::with_capacity(len);
+    let mut buf = [0u8; 64 << 10];
+    while body.len() < len {
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => return (body, false),
+            Ok(n) => body.extend_from_slice(&buf[..n]),
         }
-        let text = std::str::from_utf8(&line[..line.len() - 2]).unwrap();
-        let n = usize::from_str_radix(text.trim(), 16).unwrap();
-        if n == 0 {
-            let mut end = [0u8; 2];
-            let ok = s.read_exact(&mut end).is_ok() && &end == b"\r\n";
-            return (body, ok);
-        }
-        let mut chunk = vec![0u8; n + 2];
-        if s.read_exact(&mut chunk).is_err() {
-            return (body, false);
-        }
-        body.extend_from_slice(&chunk[..n]);
     }
+    let whole = body.len() == len;
+    (body, whole)
 }
 
 #[test]
@@ -111,7 +103,7 @@ fn test_download_in_progress_survives_300_dropped_downloads() {
         drop(s);
     }
 
-    let (body, clean) = read_chunked(&mut victim);
+    let (body, clean) = read_sized(&mut victim, &head);
     let first_bad = body
         .chunks(BLOCK)
         .zip(data.chunks(BLOCK))

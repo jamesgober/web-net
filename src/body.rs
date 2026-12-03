@@ -171,6 +171,8 @@ pub(crate) fn plan(
 pub(crate) struct Reading {
     reader: Box<dyn Read + Send>,
     remaining: Option<u64>,
+    /// The length the reply declares, when it is known.
+    len: Option<u64>,
     buf: Box<[u8]>,
     /// The route that streams it, for events.
     pub(crate) route: Box<str>,
@@ -207,6 +209,7 @@ impl Reading {
         Ok(Self {
             reader,
             remaining,
+            len: remaining,
             buf: vec![0u8; buffer.max(1)].into_boxed_slice(),
             route: route.into(),
         })
@@ -238,6 +241,18 @@ impl Reading {
     /// The bytes the last `fill` read.
     pub(crate) fn bytes(&self, n: usize) -> &[u8] {
         &self.buf[..n]
+    }
+
+    /// Opens the reply's stream: sized (`content-length`) when the length is
+    /// known, chunked when it is not.
+    pub(crate) fn open<'r>(
+        &self,
+        reply: &'r mut serve_net::HttpReply,
+    ) -> serve_net::ReplyStream<'r> {
+        match self.len {
+            Some(len) => reply.stream_sized(len),
+            None => reply.stream(),
+        }
     }
 
     /// Whether every byte promised has been read.

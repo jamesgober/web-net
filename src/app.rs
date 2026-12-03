@@ -247,10 +247,8 @@ pub(crate) struct Shared<E: Render> {
 
 /// The settled start of a streamed body.
 enum First {
-    /// `HEAD`: the fields only.
-    Head,
-    /// The reader had nothing.
-    Empty,
+    /// `HEAD`, or a reader that had nothing: the fields only.
+    Empty(crate::body::Reading),
     /// The first part, in the reading's buffer.
     Part(crate::body::Reading, usize),
 }
@@ -1703,15 +1701,13 @@ impl<G: Gate, E: Render> App<G, E> {
         first.map_or(Ok(()), Err)
     }
 
-    /// Settles a handler's streamed body: the range, the `HEAD` case, the
-    /// whole-body case over HTTP/2, and the first part. `Ok(None)` when the
-    /// reply needs no stream (`HEAD`, 416, or a body now in `out.body`).
+    /// Settles a handler's streamed body: the range, the `HEAD` case, and
+    /// the first part. `Ok(None)` when the reply needs no stream (416).
     #[allow(clippy::type_complexity)]
     fn prepare_stream(
         &self,
         body: crate::Body,
         http: &HttpRequest<'_>,
-        at: At<'_>,
         route: Option<&str>,
         out: &mut Out,
     ) -> std::result::Result<Option<First>, (u16, &'static str, Option<std::io::Error>)> {
@@ -1749,30 +1745,11 @@ impl<G: Gate, E: Render> App<G, E> {
         let mut reading = Reading::new(body, start, remaining, self.shared.stream_buffer, route)
             .map_err(|e| (500, "body.read", Some(e)))?;
         if head {
-            return Ok(Some(First::Head));
-        }
-        if speaks_h2(at.env) {
-            // serve-net sends no reply in parts over HTTP/2 yet: the body
-            // goes whole, up to the same limit as files.
-            out.body.clear();
-            loop {
-                match reading.fill() {
-                    Ok(Part::Data(n)) => {
-                        if out.body.len() + n > assets::WHOLE_LIMIT as usize {
-                            out.body.clear();
-                            return Err((500, "body.too_large_for_h2", None));
-                        }
-                        out.body.extend_from_slice(reading.bytes(n));
-                    }
-                    Ok(Part::End) => return Ok(None),
-                    Ok(Part::Short) => return Err((500, "body.short", None)),
-                    Err(e) => return Err((500, "body.read", Some(e))),
-                }
-            }
+            return Ok(Some(First::Empty(reading)));
         }
         match reading.fill() {
             Ok(Part::Data(n)) => Ok(Some(First::Part(reading, n))),
-            Ok(Part::End) => Ok(Some(First::Empty)),
+            Ok(Part::End) => Ok(Some(First::Empty(reading))),
             Ok(Part::Short) => Err((500, "body.short", None)),
             Err(e) => Err((500, "body.read", Some(e))),
         }
@@ -1781,12 +1758,12 @@ impl<G: Gate, E: Render> App<G, E> {
     /// Sends the first part of a streamed body and follows the rest.
     fn start_stream(&self, first: First, env: &Envelope, reply: &mut HttpReply) -> Outcome {
         match first {
-            First::Head | First::Empty => {
-                reply.stream();
+            First::Empty(reading) => {
+                reading.open(reply);
                 Outcome::Done
             }
             First::Part(reading, n) => {
-                reply.stream().send(reading.bytes(n));
+                reading.open(reply).send(reading.bytes(n));
                 if reading.done() {
                     return Outcome::Done;
                 }
@@ -1807,7 +1784,7 @@ impl<G: Gate, E: Render> App<G, E> {
             }
             Some(assets::Ongoing::Reader(mut reading)) => match reading.fill() {
                 Ok(Part::Data(n)) => {
-                    reply.stream().send(reading.bytes(n));
+                    reading.open(reply).send(reading.bytes(n));
                     if reading.done() {
                         return Outcome::Done;
                     }
@@ -1815,7 +1792,7 @@ impl<G: Gate, E: Render> App<G, E> {
                     Outcome::More
                 }
                 Ok(Part::End) => {
-                    reply.stream();
+                    reading.open(reply);
                     Outcome::Done
                 }
                 Ok(Part::Short) => {
@@ -2355,8 +2332,7 @@ impl<G: Gate, E: Render> App<G, E> {
             );
             return Some(Outcome::Done);
         };
-        let parts = !speaks_h2(at.env);
-        match assets::serve(assets, &found, &self.streams, key, parts, http, reply) {
+        match assets::serve(assets, &found, &self.streams, key, http, reply) {
             Ok(outcome) => {
                 self.secure(reply, at.tls, |_| false);
                 Some(outcome)
@@ -2374,19 +2350,6 @@ impl<G: Gate, E: Render> App<G, E> {
                     reply,
                 );
                 reply.header("retry-after", "5");
-                Some(Outcome::Done)
-            }
-            Err(assets::Unserved::TooLargeWhole) => {
-                // serve-net sends no reply in parts over HTTP/2 yet.
-                self.refuse(
-                    500,
-                    "assets.too_large_for_h2",
-                    EventKind::Failed,
-                    None,
-                    None,
-                    at,
-                    reply,
-                );
                 Some(Outcome::Done)
             }
             Err(assets::Unserved::Unreadable) => {
@@ -2474,7 +2437,7 @@ impl<G: Gate, E: Render> App<G, E> {
                 // fails at once still gets a clean error page.
                 let mut reading = None;
                 if let Some(body) = out.stream.take() {
-                    match self.prepare_stream(body, http, at, route, out) {
+                    match self.prepare_stream(body, http, route, out) {
                         Ok(r) => reading = r,
                         Err((status, code, source)) => {
                             out.reset();
@@ -2872,18 +2835,6 @@ impl<G: Gate, E: Render> fmt::Debug for App<G, E> {
     }
 }
 
-/// Whether the request came over HTTP/2: serve-net serves HTTP/2 only on a
-/// TLS connection that negotiated `h2`, or with prior knowledge behind a
-/// proxy, which a service cannot see (that case answers like HTTP/1.1 and
-/// serve-net refuses a reply in parts on it).
-fn speaks_h2(env: &Envelope) -> bool {
-    alpn_is_h2(env.tls())
-}
-
-fn alpn_is_h2(tls: Option<&serve_net::net_io::TlsInfo>) -> bool {
-    tls.and_then(|t| t.alpn()) == Some(b"h2")
-}
-
 /// Whether the client prefers JSON to HTML (no `Accept`: HTML).
 fn wants_json(accept: Option<&[u8]>) -> bool {
     // Most requests never name JSON: skip the parse for them.
@@ -2950,18 +2901,6 @@ fn encode_component(s: &str, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_alpn_is_h2() {
-        use serve_net::net_io::TlsInfo;
-        let h2 = TlsInfo::new(Some("a.test"), Some(b"h2"), 0x0304, 0x1301);
-        let h1 = TlsInfo::new(Some("a.test"), Some(b"http/1.1"), 0x0304, 0x1301);
-        let none = TlsInfo::new(Some("a.test"), None, 0x0304, 0x1301);
-        assert!(alpn_is_h2(h2.as_ref()));
-        assert!(!alpn_is_h2(h1.as_ref()));
-        assert!(!alpn_is_h2(none.as_ref()));
-        assert!(!alpn_is_h2(None));
-    }
 
     #[test]
     fn test_split_port() {
