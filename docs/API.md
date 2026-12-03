@@ -18,7 +18,7 @@
 </div>
 <br>
 
-A task-oriented tour of the 0.11 API, with every public item. The rustdoc
+A task-oriented tour of the 0.12 API, with every public item. The rustdoc
 on [docs.rs](https://docs.rs/web-net) has the same items one by one; every
 example here is compiled and run as a doctest, so this page cannot drift
 from the code. The design and its reasons are in
@@ -37,6 +37,7 @@ from the code. The design and its reasons are in
 - [Templates](#templates)
   - [A typed engine](#a-typed-engine)
   - [A dynamic engine](#a-dynamic-engine)
+- [Streaming bodies](#streaming-bodies)
 - [Static files and health](#static-files-and-health)
 - [Headers, caching, compression, CORS](#headers-caching-compression-cors)
 - [Hooks](#hooks)
@@ -53,9 +54,9 @@ from the code. The design and its reasons are in
 
 ```toml
 [dependencies]
-web-net = "0.11"
+web-net = "0.12"
 # For multipart uploads to temporary files:
-# web-net = { version = "0.11", features = ["uploads"] }
+# web-net = { version = "0.12", features = ["uploads"] }
 ```
 
 web-net runs on serve-net. `App::listen` starts a server with serve-net's
@@ -157,6 +158,7 @@ Writing the reply. Each of the first five is a whole reply and returns
 | `html(status, &str)` | `text/html; charset=utf-8` |
 | `text(status, &str)` | `text/plain; charset=utf-8` |
 | `bytes(status, content_type, &[u8])` | any type |
+| `stream(status, content_type, Body)` | a body read from a reader, sent in parts (see [Streaming bodies](#streaming-bodies)) |
 | `redirect(status, path)` | 301, 302, 303, 307, 308 to a site path; 303 after a form |
 | `render(&view)` | the route's template (see [Templates](#templates)) |
 | `redirect_external(status, url)` | to a host listed with `Builder::redirect_hosts` only |
@@ -551,6 +553,62 @@ assert_eq!(r.text(), "Named");
 | `Context::render_view(&dyn View)`, `Context::render_view_named(name, &dyn View)` | the same for a dynamic engine (Rust cannot coerce to `dyn View` during inference) |
 | `Builder::page_limit(bytes)` | the most one page may write (`DEFAULT_PAGE_LIMIT`, 8 MiB) |
 
+## Streaming bodies
+
+A body that should never sit whole in memory, such as a stored file or a
+blob, goes out from a reader with `cx.stream`. web-net reads one part at a
+time into one buffer per reply and sends it when the client has taken the
+last one, so a slow client holds back the reader, not memory.
+
+```rust
+use web_net::{App, Body, get};
+
+let app = App::builder()
+    .route(get("/files/:name", |cx| {
+        let bytes = vec![b'x'; 1_000_000]; // a file or a stored object in a real site
+        let len = bytes.len() as u64;
+        cx.set_header("etag", "\"v1\"");
+        cx.stream(200, "application/octet-stream", Body::from_seekable(std::io::Cursor::new(bytes), len))
+    }))
+    .build()?;
+
+let mut conn = serve_net::testing::TestConnection::new(app);
+let mut raw = Vec::new();
+conn.send_into(b"GET /files/a HTTP/1.1\r\nHost: localhost\r\nRange: bytes=-100\r\n\r\n", &mut raw);
+let text = String::from_utf8_lossy(&raw);
+assert!(text.starts_with("HTTP/1.1 206"));
+assert!(text.contains("content-range: bytes 999900-999999/1000000"));
+# Ok::<(), web_net::BuildError>(())
+```
+
+| Item | What it does |
+|---|---|
+| `Body::from_reader(reader, len)` | any `Read + Send`; `len` when known. Sent from the start every time |
+| `Body::from_seekable(reader, len)` | a `Read + Seek + Send` of `len` bytes: one `Range` gets 206 with `Content-Range`, a range past the end 416, and `If-Range` holds for the handler's own `ETag` |
+| `Body::len()`, `is_empty()` | the length, when known |
+| `Context::stream(status, content_type, body)` | the reply; the last writer a handler calls wins |
+| `Builder::stream_buffer(bytes)` | the buffer each such reply reads into, 1 KiB to 16 MiB (`DEFAULT_STREAM_BUFFER`, 64 KiB) |
+
+- **Framing**: the body goes out chunked. serve-net 0.9 has no reply in
+  parts with a declared length, so a streamed body carries no
+  `Content-Length` yet (a `206` carries the total in `Content-Range`). It
+  will once serve-net offers one, with no change to this API.
+- **Failures**: the first read happens before anything is sent, so a reader
+  that fails at once gives the 500 page. A reader that fails later, or ends
+  before the length it promised, ends the connection: the client sees a
+  cut-short body, never a clean end, and the events get `body.read` or
+  `body.short`. A panic in the reader mid-body is `body.panic`.
+- **Clients that leave**: serve-net's `done` drops the reader and frees its
+  buffer; a wrapper in front forwards `done` (see
+  [One request from a front](#one-request-from-a-front)).
+- **`HEAD`** sends the fields only. Over HTTP/2, which serve-net 0.9 cannot
+  send in parts, the body goes whole up to 16 MiB and a longer one is a 500
+  (`body.too_large_for_h2`).
+- **Where the reader runs**: on the worker serving the connection. Read
+  from files or memory; a slow source holds that worker.
+- At most 16,384 replies in parts (files and streams together) run at once
+  per application; past that a new one is 503 with `Retry-After`.
+
 ## Static files and health
 
 ```rust
@@ -814,7 +872,8 @@ assert_eq!(problems.problems().len(), 2);
 
 Codes web-net reports: `url.*` (as `UrlError::code`), `host.unknown`,
 `site.outside_base`, `route.none`, `route.param`, `route.no_param`,
-`assets.none`, `assets.unreadable`, `assets.busy` (503), `cors.denied`,
+`assets.none`, `assets.unreadable`, `assets.busy` (503), `body.read`,
+`body.short`, `body.panic`, `body.busy` (503), `body.too_large_for_h2`, `cors.denied`,
 `method.not_allowed`, `method.unknown`, `query.duplicate`, `query.invalid`,
 `url.not_local`, `redirect.not_local`, `redirect.not_allowed`,
 `redirect.status`, `render.no_engine`, `render.no_template`,
@@ -839,6 +898,7 @@ assert_eq!(web_net::VERSION.split('.').count(), 3);
 - `MAX_PARAMS`: parameters per route pattern.
 - `DEFAULT_PAGE_LIMIT`: the default page budget.
 - `INLINE_LIMIT`: files up to this size are read whole.
+- `DEFAULT_STREAM_BUFFER`: the buffer a streamed body reads into, 64 KiB.
 - `DEFAULT_CSP`: the default content security policy.
 - `cookie_net`, `csrf_sec`, `form_net`: the crates web-net uses, at the
   versions it uses, for `Context::set_cookie`, `Builder::csrf`, and `Context::form`.

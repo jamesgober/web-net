@@ -13,6 +13,40 @@
 
 ---
 
+## [0.12.0] - 2026-12-03
+
+Streaming reply bodies.
+
+### Added
+
+- `Context::stream(status, content_type, Body)` and `Body`: a reply body
+  read from a reader and sent in parts as the client takes it, through one
+  buffer per reply, so a download of any size never sits whole in memory.
+  `Body::from_reader(reader, len)` for any reader; `Body::from_seekable`
+  adds one `Range` (206, 416, `If-Range` against the handler's `ETag`).
+  `HEAD` sends the fields only.
+- `Builder::stream_buffer(bytes)`: the per-reply buffer, 64 KiB by default
+  (`DEFAULT_STREAM_BUFFER`), 1 KiB to 16 MiB.
+- A reader that fails at the first read gives the 500 page; one that fails
+  later, ends short, or panics ends the connection and is reported
+  (`body.read`, `body.short`, `body.panic`).
+
+### Changed
+
+- A streamed body goes out chunked: serve-net 0.9 has no reply in parts
+  with a declared length, so it carries no `Content-Length` yet. Over
+  HTTP/2 it goes whole up to 16 MiB until serve-net can send parts there.
+- Files and streamed bodies share one table of replies in progress (16,384
+  per application).
+
+### Performance
+
+- 64 downloads of a 100 MB file at once peaked at about 19.5 MiB of heap
+  (about 310 KiB each), the same per download as one alone
+  (`docs/PERFORMANCE.md`).
+
+---
+
 ## [0.11.0] - 2026-11-25
 
 Moves to serve-net 0.9, which adds HTTP/2.
@@ -499,7 +533,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/jamesgober/web-net/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/jamesgober/web-net/compare/v0.10.1...v0.11.0
 [0.10.1]: https://github.com/jamesgober/web-net/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/jamesgober/web-net/compare/v0.9.0...v0.10.0

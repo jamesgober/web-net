@@ -66,26 +66,33 @@ pub(crate) struct Stream {
     total: u64,
 }
 
+/// A reply going out in parts: a static file, or a handler's body read
+/// from a reader.
+pub(crate) enum Ongoing {
+    File(Stream),
+    Reader(crate::body::Reading),
+}
+
 /// The replies in parts of one application, by connection and request.
 /// Each record lives from the first part to the last, or until serve-net
 /// says the request is done (`HttpService::done`), so a download the client
 /// dropped frees its record too.
 #[derive(Default)]
-pub(crate) struct Streams(Mutex<HashMap<StreamKey, Stream>>);
+pub(crate) struct Streams(Mutex<HashMap<StreamKey, Ongoing>>);
 
 impl Streams {
-    fn lock(&self) -> MutexGuard<'_, HashMap<StreamKey, Stream>> {
+    fn lock(&self) -> MutexGuard<'_, HashMap<StreamKey, Ongoing>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The record of a reply whose first part went out, taken out for this
     /// part (put back with [`keep`](Self::keep) when more follow).
-    pub(crate) fn take(&self, key: StreamKey) -> Option<Stream> {
+    pub(crate) fn take(&self, key: StreamKey) -> Option<Ongoing> {
         self.lock().remove(&key)
     }
 
     /// Starts following a reply; `false` when the table is full.
-    fn start(&self, key: StreamKey, stream: Stream) -> bool {
+    pub(crate) fn start(&self, key: StreamKey, stream: Ongoing) -> bool {
         let mut m = self.lock();
         if m.len() >= MAX_STREAMS {
             return false;
@@ -94,7 +101,12 @@ impl Streams {
         true
     }
 
-    fn keep(&self, key: StreamKey, stream: Stream) {
+    /// Whether a new reply in parts may start.
+    pub(crate) fn room(&self) -> bool {
+        self.lock().len() < MAX_STREAMS
+    }
+
+    pub(crate) fn keep(&self, key: StreamKey, stream: Ongoing) {
         self.lock().insert(key, stream);
     }
 
@@ -130,7 +142,7 @@ pub(crate) fn next_part(
     let sent = reply.stream().sent();
     let outcome = send_part(&stream, sent, reply);
     if outcome == Outcome::More {
-        streams.keep(key, stream);
+        streams.keep(key, Ongoing::File(stream));
     }
     outcome
 }
@@ -747,11 +759,11 @@ pub(crate) fn serve(
     // request; `sent` says where the next part starts. The status and fields
     // set above leave with the first part only. The record is made before
     // anything is written, so a full table is a clean 503.
-    if !streams.start(key, stream) {
+    if !streams.start(key, Ongoing::File(stream)) {
         return Err(Unserved::Busy);
     }
     fields(reply);
-    let Some(stream) = streams.take(key) else {
+    let Some(Ongoing::File(stream)) = streams.take(key) else {
         return Ok(ABORT);
     };
     Ok(next_part(streams, key, stream, reply))
@@ -966,9 +978,12 @@ mod tests {
     fn test_streams_full_refuses_new_never_forgets_old() {
         let s = Streams::default();
         for i in 0..MAX_STREAMS as u32 {
-            assert!(s.start((1, i), stream()));
+            assert!(s.start((1, i), Ongoing::File(stream())));
         }
-        assert!(!s.start((2, 0), stream()), "a full table refuses");
+        assert!(
+            !s.start((2, 0), Ongoing::File(stream())),
+            "a full table refuses"
+        );
         assert_eq!(s.len(), MAX_STREAMS);
         // Every reply in progress is still there.
         assert!(s.take((1, 0)).is_some());
@@ -976,7 +991,7 @@ mod tests {
         // A request that is done frees its slot.
         s.remove((1, 5));
         assert_eq!(s.len(), MAX_STREAMS - 3);
-        assert!(s.start((2, 0), stream()));
+        assert!(s.start((2, 0), Ongoing::File(stream())));
     }
 
     #[test]

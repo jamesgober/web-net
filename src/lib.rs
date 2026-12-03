@@ -90,6 +90,7 @@
 
 mod app;
 mod assets;
+mod body;
 mod cors;
 mod csrf;
 mod cx;
@@ -107,6 +108,7 @@ mod url;
 
 pub use app::{App, Builder, Classified, DEFAULT_PAGE_LIMIT, Hook, RouteId, Routes};
 pub use assets::{Assets, INLINE_LIMIT, mime_for};
+pub use body::{Body, DEFAULT_STREAM_BUFFER};
 pub use cors::Cors;
 pub use cx::Context;
 pub use error::{BuildError, Error, Problem, Result};

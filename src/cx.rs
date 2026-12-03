@@ -24,6 +24,8 @@ pub(crate) struct Out {
     pub(crate) body: Vec<u8>,
     pub(crate) invalid: bool,
     pub(crate) has_type: bool,
+    /// A body read from a reader, sent after the handler returns.
+    pub(crate) stream: Option<crate::Body>,
 }
 
 /// Fields a handler may not set: framing is serve-net's.
@@ -44,6 +46,7 @@ impl Out {
         self.body.clear();
         self.invalid = false;
         self.has_type = false;
+        self.stream = None;
     }
 
     pub(crate) fn wipe(&mut self) {
@@ -777,6 +780,54 @@ impl<'r, I, E: Render> Context<'r, I, E> {
         self.out.status = status;
         self.out.body.clear();
         self.out.body.extend_from_slice(body);
+        self.out.stream = None;
+        Ok(())
+    }
+
+    /// Status, `content_type`, and a body read from a reader as the client
+    /// takes it: a file or a stored object of any size goes out through one
+    /// buffer per reply, never whole in memory. A slow client holds back the
+    /// reader; a client that leaves stops it.
+    ///
+    /// The body goes out chunked, after the handler returns and every
+    /// field it set. The first read happens before anything is sent, so a
+    /// reader that fails at once gives a 500 page; one that fails later
+    /// ends the connection (no status can follow a body already started)
+    /// and the failure is reported to the events as `body.read`. A reader
+    /// that ends before the length it promised ends the connection too
+    /// (`body.short`). `HEAD` sends the fields only. A body from
+    /// [`Body::from_seekable`](crate::Body::from_seekable) answers one
+    /// `Range` (206); see [`Body`](crate::Body).
+    ///
+    /// The reader runs on the worker that serves the connection: read from
+    /// files or memory here, and keep slow sources off the worker.
+    ///
+    /// ```
+    /// use web_net::{App, Body, get};
+    ///
+    /// let app = App::builder()
+    ///     .route(get("/blob", |cx| {
+    ///         let data = std::io::Cursor::new(vec![b'x'; 200_000]);
+    ///         cx.stream(200, "application/octet-stream", Body::from_seekable(data, 200_000))
+    ///     }))
+    ///     .build()?;
+    /// let mut conn = serve_net::testing::TestConnection::new(app);
+    /// let mut raw = Vec::new();
+    /// conn.send_into(b"GET /blob HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-9\r\n\r\n", &mut raw);
+    /// let text = String::from_utf8_lossy(&raw);
+    /// assert!(text.starts_with("HTTP/1.1 206"));
+    /// assert!(text.contains("content-range: bytes 0-9/200000"));
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// None; it returns [`Result`] so a handler can end with it.
+    pub fn stream(&mut self, status: u16, content_type: &str, body: crate::Body) -> Result {
+        self.content_type(content_type);
+        self.out.status = status;
+        self.out.body.clear();
+        self.out.stream = Some(body);
         Ok(())
     }
 
@@ -840,6 +891,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
     /// ```
     pub fn reply_buffer(&mut self) -> &mut Vec<u8> {
         self.out.body.clear();
+        self.out.stream = None;
         &mut self.out.body
     }
 
@@ -951,6 +1003,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
         if matched {
             self.out.status = 304;
             self.out.body.clear();
+            self.out.stream = None;
         }
         matched
     }
@@ -1122,6 +1175,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
         self.out.header("location", url.as_bytes());
         self.out.status = status;
         self.out.body.clear();
+        self.out.stream = None;
         Ok(())
     }
 
@@ -1160,6 +1214,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
         self.out.header("location", location.as_bytes());
         self.out.status = status;
         self.out.body.clear();
+        self.out.stream = None;
         Ok(())
     }
 
@@ -1278,6 +1333,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
             }
         }
         self.out.body.clear();
+        self.out.stream = None;
         let mut output = Output::new(&mut self.out.body, self.shared.page_limit);
         let rendered = engine.render(t, view, &mut output);
         let over = output.over();

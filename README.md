@@ -55,6 +55,7 @@
 ### **Built in**
 - **Forms and uploads** through form-net, **CSRF** through csrf-sec on every unsafe method, **cookies** through cookie-net.
 - **Static files** with entity tags, 304, ranges, precompressed variants, and no way out of the folder.
+- **Streaming bodies** from any reader (`cx.stream`): one buffer per reply, the client's pace sets the reader's, one `Range` for seekable readers.
 - **Security headers** by default, **CORS** per route or group, **gzip**, **cache policies** with a report a cache in front can trust.
 - **Events and checkpoints** - every refusal, denial, failure, and panic reported; in-flight revocation at web-net's stages.
 
@@ -89,10 +90,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-web-net = "0.11"
+web-net = "0.12"
 
 # Multipart uploads to temporary files:
-web-net = { version = "0.11", features = ["uploads"] }
+web-net = { version = "0.12", features = ["uploads"] }
 ```
 
 **Feature recommendations**:
@@ -172,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## **Status: Beta**
 
-**Current Version:** `0.11.0`, beta.
+**Current Version:** `0.12.0`, beta.
 **Target:** `1.0.0`, after a site has run on web-net in production (`dev/READINESS-1.0.md`).
 
 **What's complete**:
