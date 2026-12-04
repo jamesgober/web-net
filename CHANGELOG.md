@@ -13,6 +13,16 @@
 
 ---
 
+## [0.13.1] - 2026-12-03
+
+### Changed
+
+- Requires serve-net 0.10.1, which fixes connections reset in the middle of
+  a reply under load (on HTTP/2, the whole connection). No change to the
+  web-net API.
+
+---
+
 ## [0.13.0] - 2026-12-03
 
 Downloads with their length, and in parts over HTTP/2.
@@ -553,7 +563,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.13.1...HEAD
+[0.13.1]: https://github.com/jamesgober/web-net/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/jamesgober/web-net/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jamesgober/web-net/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/jamesgober/web-net/compare/v0.10.1...v0.11.0
