@@ -18,7 +18,7 @@
 </div>
 <br>
 
-A task-oriented tour of the 0.13 API, with every public item. The rustdoc
+A task-oriented tour of the 0.14 API, with every public item. The rustdoc
 on [docs.rs](https://docs.rs/web-net) has the same items one by one; every
 example here is compiled and run as a doctest, so this page cannot drift
 from the code. The design and its reasons are in
@@ -54,13 +54,13 @@ from the code. The design and its reasons are in
 
 ```toml
 [dependencies]
-web-net = "0.13"
+web-net = "0.14"
 # For multipart uploads to temporary files:
-# web-net = { version = "0.13", features = ["uploads"] }
+# web-net = { version = "0.14", features = ["uploads"] }
 ```
 
 web-net runs on serve-net. `App::listen` starts a server with serve-net's
-defaults, so most sites need no other dependency; add `serve-net = "0.10"`
+defaults, so most sites need no other dependency; add `serve-net = "0.11"`
 for TLS, several listeners, other limits, or `serve_net::testing` in tests.
 
 ## A site in five lines

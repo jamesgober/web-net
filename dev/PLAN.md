@@ -4,7 +4,7 @@
 >
 > **Read order:** [`../REPS.md`](../REPS.md) &rarr; [`DIRECTIVES.md`](./DIRECTIVES.md) &rarr; **this file** &rarr; [`ROADMAP.md`](./ROADMAP.md).
 >
-> **Status:** `0.13.0`: beta, on serve-net 0.10, with streaming bodies that declare their length and stream over HTTP/2 (`dev/SIMPLICITY-0.10.md`). Beta polish at `0.9.0` (`dev/READINESS-1.0.md`). Alpha at `0.8.0`. Hardening at `0.7.0`. Performance at `0.6.0`, negotiation and caching at `0.5.0`, actions at `0.4.0`, static files at `0.3.0`, core and design lock at `0.2.0`. The plan below was revised at 0.2.0 (D-005 to D-020): hooks replace middleware, a gate trait replaces per-crate adapters, and rendering reads typed views.
+> **Status:** `0.14.0`: beta, on serve-net 0.11, with streaming bodies that declare their length and stream over HTTP/2 (`dev/SIMPLICITY-0.10.md`). Beta polish at `0.9.0` (`dev/READINESS-1.0.md`). Alpha at `0.8.0`. Hardening at `0.7.0`. Performance at `0.6.0`, negotiation and caching at `0.5.0`, actions at `0.4.0`, static files at `0.3.0`, core and design lock at `0.2.0`. The plan below was revised at 0.2.0 (D-005 to D-020): hooks replace middleware, a gate trait replaces per-crate adapters, and rendering reads typed views.
 
 ---
 
@@ -375,7 +375,7 @@ src/
 
 | Crate | Since | Why |
 |---|---|---|
-| serve-net 0.10 (`http1`) | 0.2 | the server; `HttpService`, requests, replies, the testing helpers; http-net through its re-export |
+| serve-net 0.11 (`http1`) | 0.2 | the server; `HttpService`, requests, replies, the testing helpers; http-net through its re-export |
 | cookie-net 0.7 | 0.2 | reading the `Cookie` field; `SetCookie` (re-exported) from 0.3 |
 | parse-net 0.9.2 | 0.3 | entity tags, HTTP dates, `Range` and `If-Range`, `Accept-Encoding`; later `Accept` and media types |
 | form-net 0.9 | 0.4 | forms and uploads (re-exported) |
@@ -509,6 +509,7 @@ The held reply costs one copy of the body. It buys the guarantee that a failed h
 | D-087 | 2026-11-25 | serve-net 0.9, released as 0.11.0; over HTTP/2 (TLS with `h2`) static files go whole up to 16 MiB, larger ones are 500 `assets.too_large_for_h2`; a later part with no record ends the connection (`is_streamed`) | serve-net 0.9 refuses a reply in parts on an HTTP/2 stream. A minor release, not a patch: the serve-net types web-net passes through changed major version while 0.8 is still current, so a patch would break crates that name them on `cargo update` |
 | D-088 | 2026-12-03 | `Context::stream` with `Body::from_reader` and `Body::from_seekable`: read in parts through one buffer per reply (`Builder::stream_buffer`, 64 KiB), backpressure through serve-net's reply in parts, first read before any field (a clean 500 when it fails), later failures end the connection and are reported, one `Range` for seekable bodies; files and readers share one table, and a later part is recognised by `is_streamed` before anything else runs | downloads of stored files must not sit whole in memory. Chunked until serve-net offers a declared-length stream (O-9); whole over HTTP/2 up to 16 MiB until it streams there (O-10). Two constructors rather than one generic, because only a seekable reader can answer a range |
 | D-089 | 2026-12-03 | serve-net 0.10, released as 0.13.0: a body of known length (files over 1 MiB, `Body::from_seekable`, `Body::from_reader` with a length) goes out with `stream_sized` and carries `Content-Length`, HEAD and ranges included; unknown length stays chunked; the HTTP/2 whole-body path, its 16 MiB limit, and `assets.too_large_for_h2` / `body.too_large_for_h2` are removed | serve-net 0.10 offers a declared-length stream (O-9) and replies in parts over HTTP/2 with flow control (O-10), so one path serves both protocols and h2c behind a proxy needs no detection. Minor, like D-087: the serve-net types web-net passes through changed major version |
+| D-090 | 2026-12-04 | serve-net 0.11, released as 0.14.0; no code change | serve-net 0.11 moves its re-exported net-io to 0.8, and `Request::tls()` returns `serve_net::net_io::TlsInfo`, so the type in web-net's API changes major version: a minor release, like D-087 and D-089. Nothing else web-net uses changed (no WebSockets, no drain report) |
 | D-059 | 2026-11-09 | `Sites` lets a site with lower-case paths claim upper-case spellings of its base | it redirects them itself, instead of another site answering |
 | D-060 | 2026-11-09 | The CSRF step always applies csrf-sec's origin policy and a token; csrf-sec's `Mode` setting does not loosen it | one strict rule for every route; a looser mode would need its own decision |
 | D-056 | 2026-11-09 | `Event`, `Served`, `Classified`, and `Problem` are `#[non_exhaustive]` | web-net makes them and callers read them; a field added in 1.x must not break anyone |

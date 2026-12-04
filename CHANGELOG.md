@@ -13,6 +13,17 @@
 
 ---
 
+## [0.14.0] - 2026-12-04
+
+### Changed
+
+- serve-net 0.11. Its net-io moves to 0.8, so `Request::tls()` now returns
+  net-io 0.8's `TlsInfo`. Code that names serve-net or net-io types beside
+  web-net moves to `serve-net = "0.11"` (and net-io 0.8) with it. Nothing
+  else in the web-net API changed.
+
+---
+
 ## [0.13.1] - 2026-12-03
 
 ### Changed
@@ -563,7 +574,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.13.1...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/jamesgober/web-net/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/jamesgober/web-net/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/jamesgober/web-net/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jamesgober/web-net/compare/v0.11.0...v0.12.0
