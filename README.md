@@ -173,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## **Status: Beta**
 
-**Current Version:** `0.13.0`, beta.
+**Current Version:** `0.13.1`, beta.
 **Target:** `1.0.0`, after a site has run on web-net in production (`dev/READINESS-1.0.md`).
 
 **What's complete**:
