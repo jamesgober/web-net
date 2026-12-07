@@ -13,14 +13,48 @@
 
 ---
 
-## [0.14.0] - 2026-12-04
+## [0.14.0] - 2026-12-06
+
+serve-net 0.11 and csrf-sec 0.11.
 
 ### Changed
 
 - serve-net 0.11. Its net-io moves to 0.8, so `Request::tls()` now returns
   net-io 0.8's `TlsInfo`. Code that names serve-net or net-io types beside
-  web-net moves to `serve-net = "0.11"` (and net-io 0.8) with it. Nothing
-  else in the web-net API changed.
+  web-net moves to `serve-net = "0.11"` (and net-io 0.8) with it.
+- csrf-sec 0.11.1 (needs crypt-io 1.7 or later). csrf-sec now requires the
+  site's origin, so `Builder::csrf` takes the 32-byte key and web-net builds
+  the `Csrf` for the site's own origin: the first `host`, `https` under
+  `https_only`, `http://localhost` with no declared host. Each request is
+  still checked against the origin it came in on. A weak key is a build
+  problem.
+- `Builder::csrf_engine(Csrf)` takes a `Csrf` you configured yourself, for
+  key rotation, token lifetimes, or allowed sibling origins.
+
+### Added
+
+- `Identity::csrf_scope`: the scope a gate binds its own tokens to, beside
+  `csrf_binding` (a sign-in form's token bound to a pre-session id and the
+  scope `login`). web-net issues and checks tokens with the same binding
+  and scope, so a token the gate issued passes web-net's check and one
+  web-net issued passes the gate's. The default is no scope.
+- Refusal codes for every csrf-sec reason: `csrf.already_used`,
+  `csrf.forgotten`, `csrf.store_unavailable`, `csrf.too_many_uses`.
+
+### Upgrading from 0.13
+
+- `.csrf(Csrf::new(key)?)` becomes `.csrf(key)`. Declare the site's host
+  (`.host("example.com")`, and `.https_only()` for HTTPS) so the origin is
+  right; a site with several hosts needs nothing more, since each request
+  is checked against its own.
+- If you built the `Csrf` with `Csrf::builder()`, pass it to
+  `.csrf_engine(csrf)` and add `.own_origin("https://example.com")` to the
+  csrf-sec builder.
+- A gate that issues its own CSRF tokens with a scope implements
+  `csrf_scope` with that scope; one that does not use scopes changes
+  nothing.
+- Move `serve-net` to `0.11` (and net-io to 0.8) if your code names their
+  types.
 
 ---
 

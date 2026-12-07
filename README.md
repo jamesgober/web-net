@@ -232,7 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 <details>
   <summary><b>The build says an unsafe method needs CSRF protection?</b></summary>
-    <p>Set <code>Builder::csrf(Csrf::new(key)?)</code>, and give your identities a <code>csrf_binding</code>, or mark the route <code>.csrf_exempt("reason")</code>.</p>
+    <p>Set <code>Builder::csrf(key)</code>, and give your identities a <code>csrf_binding</code>, or mark the route <code>.csrf_exempt("reason")</code>.</p>
 </details>
 
 <details>

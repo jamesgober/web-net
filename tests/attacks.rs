@@ -355,7 +355,7 @@ fn t10_csrf() {
         }
     }
     let app = App::with_gate(S)
-        .csrf(web_net::csrf_sec::Csrf::new(*b"attack test csrf key, 32 bytes!!").unwrap())
+        .csrf(*b"attack test csrf key, 32 bytes!!")
         .route(post("/transfer", |cx: &mut Context<'_, V>| cx.text(200, "MOVED")).public())
         .build()
         .unwrap();
