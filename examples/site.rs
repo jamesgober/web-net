@@ -175,14 +175,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store: &'static Store = Box::leak(Box::new(Store::in_dir(&uploads)?));
     // A real site loads a persisted key; a fresh one per start means every
     // open form fails after a restart.
-    let mut key = [0u8; 32];
-    OsRandom.fill(&mut key)?;
+    let key = Csrf::generate_key()?;
 
     let app = App::with_gate(sessions)
         .host("127.0.0.1:8092")
         .development()
         .sign_in("/login")
-        .csrf(Csrf::new(key)?)
+        .csrf(key)
         .assets(Assets::new("/static", public))
         .health("/healthz")
         .route(

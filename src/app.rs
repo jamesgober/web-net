@@ -271,6 +271,24 @@ enum Health {
     Ready(ReadyFn),
 }
 
+/// How the application set up CSRF protection.
+enum CsrfSetup {
+    /// A key: web-net makes the `Csrf` for the site's origin at build.
+    Key(SecretKey),
+    /// A `Csrf` the application configured itself.
+    Engine(csrf_sec::Csrf),
+}
+
+/// A CSRF key held until build, cleared when dropped.
+struct SecretKey([u8; csrf_sec::KEY_LEN]);
+
+impl Drop for SecretKey {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct Site {
     /// Lower case; the first is canonical.
@@ -437,7 +455,7 @@ pub struct Builder<G: Gate, E: Render = NoRender> {
     security: SecurityHeaders,
     assets: Vec<Assets>,
     health: Vec<(String, Health)>,
-    csrf: Option<csrf_sec::Csrf>,
+    csrf: Option<CsrfSetup>,
     redirect_hosts: Vec<Box<str>>,
     compression: Option<Compression>,
     /// Problems found before `build` (an engine set after routes).
@@ -500,18 +518,24 @@ impl<G: Gate, E: Render> Builder<G, E> {
     }
 
     /// CSRF protection with csrf-sec (re-exported as
-    /// [`web_net::csrf_sec`](crate::csrf_sec)), built from a persisted
-    /// 32-byte key. Required as soon as one route takes an unsafe method and
-    /// is not [exempt](crate::Route::csrf_exempt).
+    /// [`web_net::csrf_sec`](crate::csrf_sec)), from a persisted 32-byte
+    /// key (make one once with `csrf_sec::Csrf::generate_key()` and store
+    /// it). Required as soon as one route takes an unsafe method and is not
+    /// [exempt](crate::Route::csrf_exempt).
     ///
-    /// web-net always applies the origin policy and a token, whatever the
-    /// `Csrf`'s `Mode`; its keys, lifetimes, and allowed origins apply as set.
+    /// The site's origin comes from its own settings: the first
+    /// [`host`](Self::host), with `https` under
+    /// [`https_only`](Self::https_only) (`http://localhost` for a site with
+    /// no declared host). Each request is checked against the origin it came
+    /// in on, which is always one of the site's hosts. A weak key (all bytes
+    /// equal) is a build problem. For several keys, key rotation, or other
+    /// settings, see [`csrf_engine`](Self::csrf_engine).
     ///
     /// ```
-    /// use web_net::{App, csrf_sec::Csrf, get, post};
+    /// use web_net::{App, get, post};
     ///
     /// let app = App::builder()
-    ///     .csrf(Csrf::new(*b"a persisted 32-byte secret key!!").unwrap())
+    ///     .csrf(*b"a persisted 32-byte secret key!!")
     ///     .route(get("/", |cx| cx.text(200, "form")))
     ///     .route(post("/", |cx| cx.redirect(303, "/")))
     ///     .build()?;
@@ -524,8 +548,41 @@ impl<G: Gate, E: Render> Builder<G, E> {
     /// # Ok::<(), web_net::BuildError>(())
     /// ```
     #[must_use]
-    pub fn csrf(mut self, csrf: csrf_sec::Csrf) -> Self {
-        self.csrf = Some(csrf);
+    pub fn csrf(mut self, key: [u8; csrf_sec::KEY_LEN]) -> Self {
+        self.csrf = Some(CsrfSetup::Key(SecretKey(key)));
+        self
+    }
+
+    /// CSRF protection with a `Csrf` the application built itself: several
+    /// keys during a rotation, a token lifetime, allowed sibling origins.
+    /// Use [`csrf`](Self::csrf) when one key is enough.
+    ///
+    /// web-net always applies the origin policy and a token, whatever the
+    /// `Csrf`'s `Mode`; its keys, lifetimes, and allowed origins apply as set.
+    /// Each request is checked against the origin it came in on.
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use web_net::{App, csrf_sec::{Csrf, KeyId}, get};
+    ///
+    /// let csrf = Csrf::builder()
+    ///     .key(KeyId(2), *b"the key now used to sign tokens!")
+    ///     .accept(KeyId(1), *b"last month's key, still checked!")
+    ///     .own_origin("https://example.com")
+    ///     .lifetime(Duration::from_secs(4 * 3600))
+    ///     .build()
+    ///     .unwrap();
+    /// let app = App::builder()
+    ///     .host("example.com")
+    ///     .csrf_engine(csrf)
+    ///     .route(get("/", |cx| cx.text(200, "form")))
+    ///     .build()?;
+    /// # let _ = app;
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn csrf_engine(mut self, csrf: csrf_sec::Csrf) -> Self {
+        self.csrf = Some(CsrfSetup::Engine(csrf));
         self
     }
 
@@ -1114,6 +1171,20 @@ impl<G: Gate, E: Render> Builder<G, E> {
         if self.challenge.is_empty() || !self.challenge.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             problem("www_authenticate", "the value must be visible ASCII".into());
         }
+        let has_csrf = self.csrf.is_some();
+        let csrf = match self.csrf {
+            Some(CsrfSetup::Key(key)) => {
+                match csrf_sec::Csrf::new(key.0, &site_origin(&self.site)) {
+                    Ok(csrf) => Some(csrf),
+                    Err(e) => {
+                        problem("csrf", e.to_string());
+                        None
+                    }
+                }
+            }
+            Some(CsrfSetup::Engine(csrf)) => Some(csrf),
+            None => None,
+        };
 
         if !self.security.valid() {
             problem(
@@ -1272,7 +1343,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
                 }
                 *slot = Some(entries.len() as u32);
                 let csrf = r.csrf_exempt.is_none() && !m.is_safe();
-                if csrf && self.csrf.is_none() {
+                if csrf && !has_csrf {
                     problem(
                         &subject,
                         "an unsafe method needs CSRF protection; set Builder::csrf(..) or mark the route csrf_exempt(\"reason\")".into(),
@@ -1349,7 +1420,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
                 challenge: self.challenge.into(),
                 wipe: self.wipe,
                 security: self.security,
-                csrf: self.csrf,
+                csrf,
                 redirect_hosts: self.redirect_hosts,
                 compression: self.compression,
             },
@@ -2192,7 +2263,7 @@ impl<G: Gate, E: Render> App<G, E> {
                     "http://"
                 };
                 let own = format!("{scheme}{}", host_raw.to_ascii_lowercase());
-                match csrf::check(engine, http, binding, &own, &entry.limits) {
+                match csrf::check(engine, http, binding, who.csrf_scope(), &own, &entry.limits) {
                     Ok(()) => {}
                     Err(code) => {
                         self.refuse(403, code, EventKind::Denied, req.route, None, at, reply);
@@ -2415,6 +2486,7 @@ impl<G: Gate, E: Render> App<G, E> {
                 shared: &self.shared,
                 template: entry.template,
                 binding,
+                scope: who.csrf_scope(),
                 limits: &entry.limits,
                 before_render: &entry.before_render,
                 rendering: false,
@@ -2833,6 +2905,14 @@ impl<G: Gate, E: Render> fmt::Debug for App<G, E> {
             .field("routes", &self.entries.len())
             .finish_non_exhaustive()
     }
+}
+
+/// The site's own origin for CSRF: the first declared host, `https` when
+/// the site is HTTPS only.
+fn site_origin(site: &Site) -> String {
+    let scheme = if site.https_only { "https" } else { "http" };
+    let host = site.hosts.first().map_or("localhost", |h| h);
+    format!("{scheme}://{host}")
 }
 
 /// Whether the client prefers JSON to HTML (no `Accept`: HTML).

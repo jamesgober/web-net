@@ -3,7 +3,6 @@
 
 use std::sync::OnceLock;
 
-use web_net::csrf_sec::Csrf;
 use web_net::{App, Cors, Context, Denial, Gate, Group, Hook, Identity, Request, Route, Routes, get};
 
 pub struct Visitor {
@@ -62,7 +61,7 @@ pub fn app() -> &'static App<FuzzGate> {
             .development()
             .base("/site")
             .sign_in("/login")
-            .csrf(Csrf::new(*b"web-net fuzz key, 32 bytes long!").expect("key"))
+            .csrf(*b"web-net fuzz key, 32 bytes long!")
             .hook(Hook::Routed, Routes::prefix("/blog"), |cx: &mut Context<'_, Visitor>| {
                 let _ = cx.query("lang")?;
                 Ok(())

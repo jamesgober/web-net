@@ -3,7 +3,6 @@
 use std::sync::Mutex;
 
 use serve_net::testing::{TestReply, respond};
-use web_net::csrf_sec::Csrf;
 use web_net::form_net::{self, FormError, FromForm};
 use web_net::{
     App, Context, Denial, Error, Event, EventKind, Events, Gate, Identity, Request, Route, get,
@@ -60,7 +59,7 @@ impl Events for &'static Log {
 
 fn app(log: &'static Log) -> App<Sessions> {
     App::with_gate(Sessions)
-        .csrf(Csrf::new(KEY).unwrap())
+        .csrf(KEY)
         .events(log)
         .redirect_hosts(&["accounts.example.com"])
         .route(
@@ -388,7 +387,7 @@ fn test_uploads_check_the_token_before_storing() {
     let store: &'static Store =
         Box::leak(Box::new(Store::in_dir(&dir).unwrap().memory_threshold(0)));
     let app = App::with_gate(Sessions)
-        .csrf(Csrf::new(KEY).unwrap())
+        .csrf(KEY)
         .route(
             get("/token", |cx: &mut Context<'_, Visitor>| {
                 let t = cx.csrf_token()?;

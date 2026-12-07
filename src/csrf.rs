@@ -17,7 +17,7 @@
 //! field) is refused with 403. The visitor sees a generic page; the reason
 //! goes to the events.
 
-use csrf_sec::{Csrf, Reason, RequestFacts};
+use csrf_sec::{Binding, Csrf, Reason, RequestFacts};
 use form_net::{FormKind, Inspector, Limits, PartHead, Policy, Refusal, TokenCheck, Verdict};
 use serve_net::HttpRequest;
 
@@ -35,17 +35,30 @@ pub(crate) const fn code(r: Reason) -> &'static str {
         Reason::CrossSite => "csrf.cross_site",
         Reason::OriginMismatch => "csrf.origin_mismatch",
         Reason::Unverifiable => "csrf.unverifiable",
+        Reason::AlreadyUsed => "csrf.already_used",
+        Reason::Forgotten => "csrf.forgotten",
+        Reason::StoreUnavailable => "csrf.store_unavailable",
+        Reason::TooManyUses => "csrf.too_many_uses",
         _ => "csrf.rejected",
+    }
+}
+
+/// The binding a token is issued for and checked against: the identity's
+/// value and, when it gives one, its scope.
+pub(crate) fn binding<'a>(value: &'a [u8], scope: Option<&'a str>) -> Binding<'a> {
+    match scope {
+        Some(s) => Binding::new(value).scope(s),
+        None => Binding::new(value),
     }
 }
 
 /// The token check form-net runs while it reads a form.
 pub(crate) fn token_check<'a>(
     csrf: &'a Csrf,
-    binding: &'a [u8],
+    binding: Binding<'a>,
 ) -> TokenCheck<impl FnMut(&str) -> Result<(), Refusal> + 'a> {
     TokenCheck::new(csrf_sec::FIELD_NAME, move |token| {
-        csrf.verify(binding, token)
+        csrf.verify_with(&binding, token)
             .map(|_| ())
             .map_err(|r| Refusal::new(403, code(r.reason())))
     })
@@ -82,12 +95,14 @@ pub(crate) fn check(
     csrf: &Csrf,
     req: &HttpRequest<'_>,
     binding: Option<&[u8]>,
+    scope: Option<&str>,
     own_origin: &str,
     limits: &Limits,
 ) -> Result<(), &'static str> {
-    let Some(binding) = binding.filter(|b| !b.is_empty()) else {
+    let Some(value) = binding.filter(|b| !b.is_empty()) else {
         return Err("csrf.no_binding");
     };
+    let binding = self::binding(value, scope);
     let method = req.head().method_str();
     let mut facts = RequestFacts::new(method).own_origin(own_origin);
     if let Some(v) = req.header("sec-fetch-site") {
@@ -107,7 +122,7 @@ pub(crate) fn check(
             return Err("csrf.duplicate");
         }
         return csrf
-            .verify(binding, token)
+            .verify_with(&binding, token)
             .map(|_| ())
             .map_err(|r| code(r.reason()));
     }

@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "web-net"
-version = "0.13.1"
+version = "0.14.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -56,7 +56,7 @@ uploads = ["form-net/fs"]
 [dependencies]
 # First-party crates at published versions only (dev/DIRECTIVES.md section 2).
 # serve-net: the server web-net runs in; HttpService, HttpRequest, HttpReply.
-serve-net = { version = "0.10.1", default-features = false, features = ["http1"] }
+serve-net = { version = "0.11", default-features = false, features = ["http1"] }
 # cookie-net: reading the Cookie field for gates (duplicates refused).
 cookie-net = { version = "0.8", default-features = false, features = ["std"] }
 # parse-net: entity tags, HTTP dates, ranges, and content negotiation.
@@ -64,7 +64,7 @@ parse-net = { version = "0.9.3", default-features = false, features = ["std"] }
 # form-net: urlencoded and multipart forms, typed extraction, uploads.
 form-net = { version = "0.10", default-features = false, features = ["std"] }
 # csrf-sec: session-bound tokens and the origin policy.
-csrf-sec = { version = "0.10", default-features = false, features = ["std"] }
+csrf-sec = { version = "0.11.1", default-features = false, features = ["std"] }
 # compress-lib: gzip for replies when nothing in front compresses.
 compress-lib = { version = "1.0", default-features = false }
 

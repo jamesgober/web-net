@@ -165,6 +165,8 @@ pub struct Context<'r, I, E: Render = NoRender> {
     pub(crate) shared: &'r Shared<E>,
     pub(crate) template: Option<TemplateId>,
     pub(crate) binding: Option<&'r [u8]>,
+    /// The identity's CSRF scope, beside `binding`.
+    pub(crate) scope: Option<&'r str>,
     pub(crate) limits: &'r form_net::Limits,
     pub(crate) before_render: &'r [crate::app::HookFn<I, E>],
     pub(crate) rendering: bool,
@@ -606,7 +608,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
     /// every call (masked), so a compression side channel cannot recover it.
     ///
     /// ```
-    /// use web_net::{App, Context, Denial, Gate, Identity, Request, csrf_sec::Csrf, get};
+    /// use web_net::{App, Context, Denial, Gate, Identity, Request, get};
     ///
     /// struct Visitor;
     /// impl Identity for Visitor {
@@ -623,7 +625,7 @@ impl<'r, I, E: Render> Context<'r, I, E> {
     ///
     /// // `Sessions` is a gate whose identity is `Visitor`.
     /// let app = App::with_gate(Sessions)
-    ///     .csrf(Csrf::new(*b"a persisted 32-byte secret key!!").unwrap())
+    ///     .csrf(*b"a persisted 32-byte secret key!!")
     ///     .route(get("/form", |cx: &mut Context<'_, Visitor>| {
     ///         let token = cx.csrf_token()?;
     ///         cx.html(200, &format!("<input type=hidden name=csrf_token value=\"{token}\">"))
@@ -644,12 +646,12 @@ impl<'r, I, E: Render> Context<'r, I, E> {
             .csrf
             .as_ref()
             .ok_or_else(|| Error::internal("csrf.no_engine"))?;
-        let binding = self
+        let value = self
             .binding
             .filter(|b| !b.is_empty())
             .ok_or_else(|| Error::internal("csrf.no_binding"))?;
         engine
-            .issue(binding)
+            .issue_with(&crate::csrf::binding(value, self.scope))
             .map(|t| t.as_str().to_owned())
             .map_err(|e| Error::internal("csrf.issue").with_source(e))
     }

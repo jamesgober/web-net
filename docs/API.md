@@ -18,7 +18,7 @@
 </div>
 <br>
 
-A task-oriented tour of the 0.13 API, with every public item. The rustdoc
+A task-oriented tour of the 0.14 API, with every public item. The rustdoc
 on [docs.rs](https://docs.rs/web-net) has the same items one by one; every
 example here is compiled and run as a doctest, so this page cannot drift
 from the code. The design and its reasons are in
@@ -54,13 +54,13 @@ from the code. The design and its reasons are in
 
 ```toml
 [dependencies]
-web-net = "0.13"
+web-net = "0.14"
 # For multipart uploads to temporary files:
-# web-net = { version = "0.13", features = ["uploads"] }
+# web-net = { version = "0.14", features = ["uploads"] }
 ```
 
 web-net runs on serve-net. `App::listen` starts a server with serve-net's
-defaults, so most sites need no other dependency; add `serve-net = "0.10"`
+defaults, so most sites need no other dependency; add `serve-net = "0.11"`
 for TLS, several listeners, other limits, or `serve_net::testing` in tests.
 
 ## A site in five lines
@@ -296,7 +296,7 @@ declares none takes the group's.
 | `render(engine)` | the template engine; before routes and hooks |
 | `sign_in(path)` | where a sign-in denial on `GET` and `HEAD` sends the visitor (303, with `next`) |
 | `www_authenticate(&str)` | the `WWW-Authenticate` value with a 401 (default `Session`) |
-| `csrf(csrf_sec::Csrf)` | CSRF protection |
+| `csrf(key)`, `csrf_engine(csrf_sec::Csrf)` | CSRF protection from a 32-byte key for the site's origin, or from a `Csrf` you configured (key rotation, lifetimes) |
 | `redirect_hosts(&[&str])` | hosts `Context::redirect_external` may send to |
 | `assets(Assets)`, `health(path)`, `ready(path, check)` | see [Static files](#static-files-and-health) |
 | `security_headers(SecurityHeaders)`, `compress(Compression)` | see [Headers](#headers-caching-compression-cors) |
@@ -394,7 +394,7 @@ assert_eq!(r.text(), "ann");
 | Item | What it is |
 |---|---|
 | `trait Gate { type Identity; type Rule; fn authenticate; fn authorize }` | the one security interface |
-| `trait Identity { fn is_guest; fn csrf_binding; fn set_cookie }` | who is asking; `csrf_binding` is the session secret CSRF tokens are bound to; `set_cookie` a field the gate wants on every reply (a dead session cleared) |
+| `trait Identity { fn is_guest; fn csrf_binding; fn csrf_scope; fn set_cookie }` | who is asking; `csrf_binding` is the session secret CSRF tokens are bound to, `csrf_scope` the scope beside it when the gate issues its own tokens with one (a sign-in form's `login`); `set_cookie` a field the gate wants on every reply (a dead session cleared) |
 | `Open`, `Guest`, `NoRule` | the default gate, its identity, its empty rule type |
 | `Denial::sign_in(code)` | 303 to the sign-in page for `GET`/`HEAD`, else 401 |
 | `Denial::forbidden(code)` | 403 |
@@ -410,13 +410,17 @@ assert_eq!(r.text(), "ann");
 
 Every unsafe method (`POST`, `PUT`, `PATCH`, `DELETE`) is checked for CSRF
 before its handler runs: csrf-sec's origin policy, then a token bound to the
-visitor's session (`Identity::csrf_binding`), from the `X-CSRF-Token` header
-or the `csrf_token` field. A route that takes an unsafe method needs
+visitor's session (`Identity::csrf_binding`, with `Identity::csrf_scope`
+when the gate gives one), from the `X-CSRF-Token` header or the
+`csrf_token` field. A route that takes an unsafe method needs
 `Builder::csrf` or `Route::csrf_exempt(reason)`, or the app does not build.
+The site's origin for the policy comes from its settings (the first
+`host`, `https` under `https_only`); each request is checked against the
+origin it came in on, always one of the site's hosts.
 
 ```rust
 use web_net::form_net::{self, FromForm};
-use web_net::{App, Context, Denial, Gate, Identity, Request, csrf_sec::Csrf, get, post};
+use web_net::{App, Context, Denial, Gate, Identity, Request, get, post};
 
 struct Visitor;
 impl Identity for Visitor {
@@ -437,7 +441,7 @@ form_net::form! {
 }
 
 let app = App::with_gate(Sessions)
-    .csrf(Csrf::new(*b"a persisted 32-byte secret key!!").unwrap())
+    .csrf(*b"a persisted 32-byte secret key!!")
     .route(get("/account/email", |cx: &mut Context<'_, Visitor>| {
         let token = cx.csrf_token()?;
         cx.html(200, &format!("<form method=post><input type=hidden name=csrf_token value=\"{token}\">..."))
@@ -462,7 +466,7 @@ assert_eq!(r.status, 403); // no token
 | `Context::form_inspected::<T, N>(&mut N)` | the same, with an inspector that sees every part first |
 | `Context::upload(&Store)` | a multipart upload into a `form_net::Store` (feature `uploads`); `upload_inspected` with an inspector |
 | `Context::csrf_token()` | a fresh masked token for the visitor's binding |
-| `Builder::csrf(Csrf)`, `Route::csrf_exempt(reason)` | protection, or an exemption with its reason |
+| `Builder::csrf(key)`, `Builder::csrf_engine(Csrf)`, `Route::csrf_exempt(reason)` | protection, or an exemption with its reason |
 
 Refusal codes: `csrf.no_binding`, `csrf.missing`, `csrf.duplicate`,
 `csrf.unreadable_form`, `csrf.no_engine`, and csrf-sec's reasons as

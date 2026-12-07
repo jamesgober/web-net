@@ -37,6 +37,28 @@ pub trait Identity: Send + Sync + 'static {
         None
     }
 
+    /// The scope CSRF tokens are bound to, beside
+    /// [`csrf_binding`](Self::csrf_binding), when the gate issues its own
+    /// tokens with one: a sign-in form's token bound to a pre-session id
+    /// and the scope `login`, say. web-net issues and checks tokens with the
+    /// same binding and scope, so a token the gate issued passes here and
+    /// one web-net issued passes the gate. `None` (the default): no scope.
+    ///
+    /// ```
+    /// use web_net::Identity;
+    ///
+    /// struct Visitor { pre_session: Vec<u8> }
+    /// impl Identity for Visitor {
+    ///     fn is_guest(&self) -> bool { true }
+    ///     fn csrf_binding(&self) -> Option<&[u8]> { Some(&self.pre_session) }
+    ///     fn csrf_scope(&self) -> Option<&str> { Some("login") }
+    /// }
+    /// # assert_eq!(Visitor { pre_session: vec![1] }.csrf_scope(), Some("login"));
+    /// ```
+    fn csrf_scope(&self) -> Option<&str> {
+        None
+    }
+
     /// A `Set-Cookie` value the gate wants on the reply (a dead session's
     /// cookie cleared, a pre-session id set). [`App::respond`](crate::App::respond)
     /// writes it on every exit after authentication, once; when the caller
