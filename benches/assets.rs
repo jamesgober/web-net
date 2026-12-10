@@ -32,6 +32,10 @@ impl HttpService for Shared {
     fn done(&self, env: &serve_net::Envelope, finished: &serve_net::Finished) {
         self.0.done(env, finished);
     }
+
+    fn reads_replied_at(&self) -> bool {
+        self.0.reads_replied_at()
+    }
 }
 
 fn run(service: &Shared, req: &[u8], iters: u64) -> Duration {

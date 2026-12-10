@@ -13,6 +13,21 @@
 
 ---
 
+## [0.16.0] - 2026-12-10
+
+serve-net 0.12.
+
+### Changed
+
+- serve-net 0.12. Code that names serve-net types beside web-net moves to
+  `serve-net = "0.12"` with it. Nothing in the web-net API changed.
+- `App` and `Sites` tell serve-net they do not read the reply time in
+  `done`, so serve-net skips one clock read a request when no observer
+  needs it. An observer that reads `Finished::replied_at` still gets it.
+- Idle HTTP/1.1 connections hold less memory, through serve-net 0.12.
+
+---
+
 ## [0.15.0] - 2026-12-09
 
 csrf-sec 1.0.
@@ -623,7 +638,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/jamesgober/web-net/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jamesgober/web-net/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jamesgober/web-net/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/jamesgober/web-net/compare/v0.13.0...v0.13.1

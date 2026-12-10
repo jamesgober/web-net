@@ -437,3 +437,22 @@ fn test_sites_lowercase_site_claims_its_upper_case_paths() {
     let r = send(&sites, "GET /BLOG/X HTTP/1.1\r\nHost: localhost");
     assert_eq!((r.status, h(&r, "location")), (301, "/blog/x"));
 }
+
+#[test]
+fn test_app_and_sites_do_not_ask_for_the_reply_time() {
+    let app = || {
+        App::builder()
+            .route(get("/", |cx| cx.text(200, "ok")).public())
+            .build()
+            .unwrap()
+    };
+    let one = app();
+    assert!(!HttpService::reads_replied_at(&one));
+    assert_eq!(send(&one, "GET / HTTP/1.1\r\nHost: localhost").status, 200);
+    let sites = web_net::Sites::new().site(app());
+    assert!(!HttpService::reads_replied_at(&sites));
+    assert_eq!(
+        send(&sites, "GET / HTTP/1.1\r\nHost: localhost").status,
+        200
+    );
+}

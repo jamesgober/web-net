@@ -2869,6 +2869,12 @@ impl<G: Gate, E: Render> HttpService for App<G, E> {
     fn done(&self, env: &Envelope, _finished: &serve_net::Finished) {
         self.forget(env);
     }
+
+    /// `done` does not read the reply time, so serve-net skips that clock
+    /// read unless an observer asks for it.
+    fn reads_replied_at(&self) -> bool {
+        false
+    }
 }
 
 /// One TCP listener per address `addr` resolves to, serving `service`.

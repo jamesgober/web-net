@@ -187,6 +187,10 @@ impl<G: Gate, E: Render> HttpService for Sites<G, E> {
             app.forget(env);
         }
     }
+
+    fn reads_replied_at(&self) -> bool {
+        false
+    }
 }
 
 impl<G: Gate, E: Render> std::fmt::Debug for Sites<G, E> {
