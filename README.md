@@ -90,10 +90,10 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-web-net = "0.15"
+web-net = "0.16"
 
 # Multipart uploads to temporary files:
-web-net = { version = "0.15", features = ["uploads"] }
+web-net = { version = "0.16", features = ["uploads"] }
 ```
 
 **Feature recommendations**:
@@ -173,7 +173,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## **Status: Beta**
 
-**Current Version:** `0.15.0`, beta.
+**Current Version:** `0.16.0`, beta.
 **Target:** `1.0.0`, after a site has run on web-net in production (`dev/READINESS-1.0.md`).
 
 **What's complete**:

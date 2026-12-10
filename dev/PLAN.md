@@ -4,7 +4,7 @@
 >
 > **Read order:** [`../REPS.md`](../REPS.md) &rarr; [`DIRECTIVES.md`](./DIRECTIVES.md) &rarr; **this file** &rarr; [`ROADMAP.md`](./ROADMAP.md).
 >
-> **Status:** `0.15.0`: beta, on serve-net 0.11 and csrf-sec 1.0, with streaming bodies that declare their length and stream over HTTP/2 (`dev/SIMPLICITY-0.10.md`). Beta polish at `0.9.0` (`dev/READINESS-1.0.md`). Alpha at `0.8.0`. Hardening at `0.7.0`. Performance at `0.6.0`, negotiation and caching at `0.5.0`, actions at `0.4.0`, static files at `0.3.0`, core and design lock at `0.2.0`. The plan below was revised at 0.2.0 (D-005 to D-020): hooks replace middleware, a gate trait replaces per-crate adapters, and rendering reads typed views.
+> **Status:** `0.16.0`: beta, on serve-net 0.12 and csrf-sec 1.0, with streaming bodies that declare their length and stream over HTTP/2 (`dev/SIMPLICITY-0.10.md`). Beta polish at `0.9.0` (`dev/READINESS-1.0.md`). Alpha at `0.8.0`. Hardening at `0.7.0`. Performance at `0.6.0`, negotiation and caching at `0.5.0`, actions at `0.4.0`, static files at `0.3.0`, core and design lock at `0.2.0`. The plan below was revised at 0.2.0 (D-005 to D-020): hooks replace middleware, a gate trait replaces per-crate adapters, and rendering reads typed views.
 
 ---
 
@@ -375,7 +375,7 @@ src/
 
 | Crate | Since | Why |
 |---|---|---|
-| serve-net 0.11 (`http1`) | 0.2 | the server; `HttpService`, requests, replies, the testing helpers; http-net through its re-export |
+| serve-net 0.12 (`http1`) | 0.2 | the server; `HttpService`, requests, replies, the testing helpers; http-net through its re-export |
 | cookie-net 0.7 | 0.2 | reading the `Cookie` field; `SetCookie` (re-exported) from 0.3 |
 | parse-net 0.9.2 | 0.3 | entity tags, HTTP dates, `Range` and `If-Range`, `Accept-Encoding`; later `Accept` and media types |
 | form-net 0.9 | 0.4 | forms and uploads (re-exported) |
@@ -512,6 +512,7 @@ The held reply costs one copy of the body. It buys the guarantee that a failed h
 | D-090 | 2026-12-04 | serve-net 0.11, released as 0.14.0; no code change | serve-net 0.11 moves its re-exported net-io to 0.8, and `Request::tls()` returns `serve_net::net_io::TlsInfo`, so the type in web-net's API changes major version: a minor release, like D-087 and D-089. Nothing else web-net uses changed (no WebSockets, no drain report) |
 | D-091 | 2026-12-06 | csrf-sec 0.11.1 in 0.14.0: `Builder::csrf(key)` builds the `Csrf` for the site's own origin (first `host`, `https` under `https_only`, `http://localhost` without a host); `Builder::csrf_engine(Csrf)` for a configured one; `Identity::csrf_scope` (default `None`) joins the binding for issuing and checking; every `Reason` has its own code | csrf-sec 0.11 requires the origin. The site already declares its hosts, so asking for the origin again would repeat it; web-net still checks each request against the origin it came in on. A gate that issues a sign-in token bound to a pre-session id with the scope `login` must be checked with the same binding, scope included, or every sign-in through web-net fails as `bad_mac` |
 | D-092 | 2026-12-09 | csrf-sec 1.0.0-rc.1, released as 0.15.0; no code change | The release candidate has the same API as 0.11.1. `csrf_sec::Csrf` is re-exported and taken by `Builder::csrf_engine`, so its crate version is part of web-net's API: a minor release. A gate that hands its own `Csrf` to web-net moves to the same csrf-sec |
+| D-093 | 2026-12-10 | serve-net 0.12, released as 0.16.0; `App` and `Sites` answer `reads_replied_at` with `false` | serve-net 0.12 added two trait methods with defaults, so nothing had to change, but the types web-net passes through changed major version: a minor release, like D-090. web-net's `done` never reads `Finished::replied_at`, so serve-net can skip that clock read (about 20 ns a request); an observer that reads it keeps its own `true`. web-net has no engine of its own, so `Engine::fresh_when_idle` does not apply |
 | D-059 | 2026-11-09 | `Sites` lets a site with lower-case paths claim upper-case spellings of its base | it redirects them itself, instead of another site answering |
 | D-060 | 2026-11-09 | The CSRF step always applies csrf-sec's origin policy and a token; csrf-sec's `Mode` setting does not loosen it | one strict rule for every route; a looser mode would need its own decision |
 | D-056 | 2026-11-09 | `Event`, `Served`, `Classified`, and `Problem` are `#[non_exhaustive]` | web-net makes them and callers read them; a field added in 1.x must not break anyone |
