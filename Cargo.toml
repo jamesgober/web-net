@@ -3,7 +3,7 @@
 # =============================================================================
 [package]
 name    = "web-net"
-version = "0.14.0"
+version = "0.15.0"
 
 # Minimum Supported Rust Version (MSRV)
 rust-version = "1.85"
@@ -64,7 +64,7 @@ parse-net = { version = "0.9.3", default-features = false, features = ["std"] }
 # form-net: urlencoded and multipart forms, typed extraction, uploads.
 form-net = { version = "0.10", default-features = false, features = ["std"] }
 # csrf-sec: session-bound tokens and the origin policy.
-csrf-sec = { version = "0.11.1", default-features = false, features = ["std"] }
+csrf-sec = { version = "1.0.0-rc.1", default-features = false, features = ["std"] }
 # compress-lib: gzip for replies when nothing in front compresses.
 compress-lib = { version = "1.0", default-features = false }
 

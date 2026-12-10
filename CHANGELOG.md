@@ -13,6 +13,21 @@
 
 ---
 
+## [0.15.0] - 2026-12-09
+
+csrf-sec 1.0.
+
+### Changed
+
+- csrf-sec 1.0.0-rc.1, the release candidate for csrf-sec 1.0. Its API is
+  the same as 0.11.1, so nothing in web-net changed. The re-exported
+  `csrf_sec` types (the `Csrf` you pass to `Builder::csrf_engine`) now come
+  from csrf-sec 1.0, so code that builds its own `Csrf` moves to
+  `csrf-sec = "1.0.0-rc.1"` with web-net. An app that uses
+  `Builder::csrf(key)` changes nothing.
+
+---
+
 ## [0.14.0] - 2026-12-06
 
 serve-net 0.11 and csrf-sec 0.11.
@@ -608,7 +623,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/jamesgober/web-net/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jamesgober/web-net/compare/v0.13.1...v0.14.0
 [0.13.1]: https://github.com/jamesgober/web-net/compare/v0.13.0...v0.13.1
 [0.13.0]: https://github.com/jamesgober/web-net/compare/v0.12.0...v0.13.0
