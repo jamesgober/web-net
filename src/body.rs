@@ -176,6 +176,8 @@ pub(crate) struct Reading {
     buf: Box<[u8]>,
     /// The route that streams it, for events.
     pub(crate) route: Box<str>,
+    /// The last read was slow: the next part goes to a reader.
+    pub(crate) slow: bool,
 }
 
 /// One read's result.
@@ -212,11 +214,18 @@ impl Reading {
             len: remaining,
             buf: vec![0u8; buffer.max(1)].into_boxed_slice(),
             route: route.into(),
+            slow: false,
         })
     }
 
-    /// Reads the next part into the buffer.
+    /// Reads the next part into the buffer, and notes whether it was slow.
     pub(crate) fn fill(&mut self) -> io::Result<Part> {
+        let (part, slow) = crate::readers::timed(|| self.read_part());
+        self.slow = slow;
+        part
+    }
+
+    fn read_part(&mut self) -> io::Result<Part> {
         let want = match self.remaining {
             Some(0) => return Ok(Part::End),
             Some(r) => usize::try_from(r).unwrap_or(usize::MAX).min(self.buf.len()),

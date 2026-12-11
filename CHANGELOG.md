@@ -13,6 +13,27 @@
 
 ---
 
+## [0.16.1] - 2026-12-10
+
+Slow downloads no longer hold up the worker.
+
+### Added
+
+- `Builder::readers(threads)` and `DEFAULT_READERS` (4). When a part of a
+  large reply (a static file over 1 MiB, a body from `Context::stream`)
+  takes a millisecond or more to read, the next part is read on one of the
+  application's reader threads and handed back to serve-net, so a cold
+  disk or a slow source holds up no other connection on that worker. Fast
+  reads stay on the worker, where they cost less than the hand-off. `0`
+  keeps every read on the worker. The first part is always read on the
+  worker, so a failure before the reply starts still gets its error page.
+
+### Changed
+
+- Needs serve-net 0.12.4 or later.
+
+---
+
 ## [0.16.0] - 2026-12-10
 
 serve-net 0.12.
@@ -638,7 +659,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.1...HEAD
+[0.16.1]: https://github.com/jamesgober/web-net/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/jamesgober/web-net/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jamesgober/web-net/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jamesgober/web-net/compare/v0.13.1...v0.14.0

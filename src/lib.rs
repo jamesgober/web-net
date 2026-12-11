@@ -99,6 +99,7 @@ mod events;
 mod gate;
 mod headers;
 mod policy;
+mod readers;
 mod render;
 mod request;
 mod route;
@@ -106,7 +107,9 @@ mod router;
 mod sites;
 mod url;
 
-pub use app::{App, Builder, Classified, DEFAULT_PAGE_LIMIT, Hook, RouteId, Routes};
+pub use app::{
+    App, Builder, Classified, DEFAULT_PAGE_LIMIT, DEFAULT_READERS, Hook, RouteId, Routes,
+};
 pub use assets::{Assets, INLINE_LIMIT, mime_for};
 pub use body::{Body, DEFAULT_STREAM_BUFFER};
 pub use cors::Cors;

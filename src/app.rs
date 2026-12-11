@@ -35,6 +35,14 @@ use crate::{
 /// ```
 pub const DEFAULT_PAGE_LIMIT: usize = 8 << 20;
 
+/// The default number of threads that read the later parts of large
+/// replies, per application (see [`Builder::readers`]).
+///
+/// ```
+/// assert_eq!(web_net::DEFAULT_READERS, 4);
+/// ```
+pub const DEFAULT_READERS: usize = 4;
+
 /// A named point in the pipeline where registered code runs, only for the
 /// routes it registered for. A route with no hooks pays nothing.
 ///
@@ -232,7 +240,7 @@ pub struct RouteId(pub u32);
 pub(crate) struct Shared<E: Render> {
     pub(crate) render: Option<E>,
     pub(crate) checkpoint: Option<Box<dyn crate::Checkpoint>>,
-    pub(crate) events: Box<dyn Events>,
+    pub(crate) events: Arc<dyn Events>,
     pub(crate) page_limit: usize,
     pub(crate) stream_buffer: usize,
     pub(crate) base: Box<str>,
@@ -364,7 +372,8 @@ pub struct App<G: Gate = Open, E: Render = NoRender> {
     allow_all: Box<str>,
     assets: Vec<Assets>,
     health: Vec<(Box<str>, Health)>,
-    streams: assets::Streams,
+    streams: Arc<assets::Streams>,
+    readers: crate::readers::Readers,
 }
 
 impl App<Open> {
@@ -449,6 +458,7 @@ pub struct Builder<G: Gate, E: Render = NoRender> {
     events: Box<dyn Events>,
     page_limit: usize,
     stream_buffer: usize,
+    readers: usize,
     sign_in: Option<String>,
     challenge: String,
     wipe: bool,
@@ -475,6 +485,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
             events: Box::new(NoEvents),
             page_limit: DEFAULT_PAGE_LIMIT,
             stream_buffer: crate::DEFAULT_STREAM_BUFFER,
+            readers: DEFAULT_READERS,
             sign_in: None,
             challenge: "Session".into(),
             wipe: false,
@@ -1077,6 +1088,32 @@ impl<G: Gate, E: Render> Builder<G, E> {
         self
     }
 
+    /// The threads that read the later parts of large replies (static files
+    /// over [`INLINE_LIMIT`](crate::INLINE_LIMIT), bodies from
+    /// [`Context::stream`]) away from serve-net's worker when reads are
+    /// slow (default [`DEFAULT_READERS`], 4; at most 256). A cold disk or a
+    /// slow reader then holds up no other connection on that worker. `0`
+    /// reads every part on the worker.
+    ///
+    /// Every read is timed. After one that took a millisecond or more, the
+    /// reply's next part goes to a reader; after a fast one, it is read on
+    /// the worker again, since a read from the page cache costs less than
+    /// the hand-off to another thread. The first part is always read on the
+    /// worker, so a file or reader that fails before the reply starts still
+    /// gets its error page. The threads start with the first part that
+    /// needs them. When every place in their queue is taken, the part is
+    /// read on the worker.
+    ///
+    /// ```
+    /// let app = web_net::App::builder().readers(8).build()?;
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn readers(mut self, threads: usize) -> Self {
+        self.readers = threads;
+        self
+    }
+
     /// Zero the reply buffers web-net reuses after every request, so one
     /// visitor's page never lingers in memory another request reuses. Costs
     /// one pass over the bytes written.
@@ -1167,6 +1204,9 @@ impl<G: Gate, E: Render> Builder<G, E> {
                 "stream_buffer",
                 "the stream buffer must be between 1 KiB and 16 MiB".into(),
             );
+        }
+        if self.readers > 256 {
+            problem("readers", "at most 256 reader threads".into());
         }
         if self.challenge.is_empty() || !self.challenge.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             problem("www_authenticate", "the value must be visible ASCII".into());
@@ -1412,7 +1452,7 @@ impl<G: Gate, E: Render> Builder<G, E> {
             shared: Shared {
                 render: self.render,
                 checkpoint: self.checkpoint,
-                events: self.events,
+                events: Arc::from(self.events),
                 page_limit: self.page_limit,
                 stream_buffer: self.stream_buffer,
                 base: base.into(),
@@ -1431,7 +1471,8 @@ impl<G: Gate, E: Render> Builder<G, E> {
             allow_all: String::from_utf8(v).unwrap_or_default().into(),
             assets,
             health,
-            streams: assets::Streams::default(),
+            streams: Arc::default(),
+            readers: crate::readers::Readers::new(self.readers),
         })
     }
 }
@@ -1481,6 +1522,7 @@ impl<G: Gate> Builder<G, NoRender> {
         b.events = self.events;
         b.page_limit = self.page_limit;
         b.stream_buffer = self.stream_buffer;
+        b.readers = self.readers;
         b.sign_in = self.sign_in;
         b.challenge = self.challenge;
         b.wipe = self.wipe;
@@ -1845,54 +1887,40 @@ impl<G: Gate, E: Render> App<G, E> {
         }
     }
 
-    /// A later part of a reply in parts.
+    /// A later part of a reply in parts. When the last read was slow it is
+    /// read on a reader thread and handed to serve-net through the reply's
+    /// token, so a slow disk or reader holds up no other connection on this
+    /// worker.
     fn next_part(&self, env: &Envelope, reply: &mut HttpReply) -> Outcome {
-        use crate::body::Part;
         let key = (env.connection().get(), env.seq().get());
-        match self.streams.take(key) {
-            Some(assets::Ongoing::File(stream)) => {
-                assets::next_part(&self.streams, key, stream, reply)
+        // The record is gone: end the connection rather than send anything
+        // else inside this reply.
+        let Some(ongoing) = self.streams.take(key) else {
+            return assets::ABORT;
+        };
+        let failed = PartFailed {
+            events: Arc::clone(&self.shared.events),
+            id: RequestId::of(env),
+        };
+        let Some(place) = self.readers.place(ongoing.slow()) else {
+            let (outcome, more) = read_part(ongoing, reply, &failed);
+            if let Some(more) = more {
+                self.streams.keep(key, more);
             }
-            Some(assets::Ongoing::Reader(mut reading)) => match reading.fill() {
-                Ok(Part::Data(n)) => {
-                    reading.open(reply).send(reading.bytes(n));
-                    if reading.done() {
-                        return Outcome::Done;
-                    }
-                    self.streams.keep(key, assets::Ongoing::Reader(reading));
-                    Outcome::More
-                }
-                Ok(Part::End) => {
-                    reading.open(reply);
-                    Outcome::Done
-                }
-                Ok(Part::Short) => {
-                    self.event(
-                        EventKind::Failed,
-                        env,
-                        Some(&reading.route),
-                        500,
-                        "body.short",
-                        None,
-                    );
-                    assets::ABORT
-                }
-                Err(e) => {
-                    self.event(
-                        EventKind::Failed,
-                        env,
-                        Some(&reading.route),
-                        500,
-                        "body.read",
-                        Some(&e),
-                    );
-                    assets::ABORT
-                }
-            },
-            // The record is gone: end the connection rather than send
-            // anything else inside this reply.
-            None => assets::ABORT,
+            return outcome;
+        };
+        let mut token = reply.defer();
+        let streams = Arc::clone(&self.streams);
+        let job: crate::readers::Job = Box::new(move || {
+            let _place = place;
+            let (outcome, more) = read_part(ongoing, token.reply(), &failed);
+            hand_over(token, outcome, more, &streams, key);
+        });
+        if let Err(job) = self.readers.run(job) {
+            // No reader thread could start: read it here.
+            job();
         }
+        Outcome::Deferred
     }
 
     /// What a request held once it is over, for `HttpService::done`.
@@ -2859,6 +2887,117 @@ impl<G: Gate, E: Render> App<G, E> {
     }
 }
 
+/// Where a part that could not be read is reported.
+struct PartFailed {
+    events: Arc<dyn Events>,
+    id: RequestId,
+}
+
+impl PartFailed {
+    fn report(
+        &self,
+        route: &str,
+        code: &'static str,
+        source: Option<&(dyn std::error::Error + 'static)>,
+    ) {
+        let event = Event {
+            kind: EventKind::Failed,
+            id: self.id,
+            route: Some(route),
+            status: 500,
+            code,
+            source,
+        };
+        // A sink that panics loses its event, never the reply.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.events.event(&event)));
+    }
+}
+
+/// Reads one later part into `reply`: the outcome, and the record to keep
+/// when more parts follow.
+fn read_part(
+    ongoing: assets::Ongoing,
+    reply: &mut HttpReply,
+    failed: &PartFailed,
+) -> (Outcome, Option<assets::Ongoing>) {
+    use crate::body::Part;
+    match ongoing {
+        assets::Ongoing::File(stream) => {
+            let mut stream = stream;
+            let outcome = assets::file_part(&mut stream, reply);
+            if outcome == Outcome::More {
+                (outcome, Some(assets::Ongoing::File(stream)))
+            } else {
+                (outcome, None)
+            }
+        }
+        assets::Ongoing::Reader(mut reading) => match reading.fill() {
+            Ok(Part::Data(n)) => {
+                reading.open(reply).send(reading.bytes(n));
+                if reading.done() {
+                    (Outcome::Done, None)
+                } else {
+                    (Outcome::More, Some(assets::Ongoing::Reader(reading)))
+                }
+            }
+            Ok(Part::End) => {
+                reading.open(reply);
+                (Outcome::Done, None)
+            }
+            Ok(Part::Short) => {
+                failed.report(&reading.route, "body.short", None);
+                (assets::ABORT, None)
+            }
+            Err(e) => {
+                failed.report(&reading.route, "body.read", Some(&e));
+                (assets::ABORT, None)
+            }
+        },
+    }
+}
+
+/// Hands a part read on a reader thread to serve-net. The record goes back
+/// first, so it is there when serve-net asks for the next part; if nobody
+/// waits for the reply any more, it goes again. A part that could not be
+/// read drops the token, which ends the connection: a body cut short never
+/// looks complete.
+fn hand_over(
+    mut token: serve_net::ReplyToken,
+    outcome: Outcome,
+    more: Option<assets::Ongoing>,
+    streams: &assets::Streams,
+    key: assets::StreamKey,
+) {
+    let last = match outcome {
+        Outcome::More => false,
+        Outcome::Done => true,
+        _ => return,
+    };
+    if let Some(more) = more {
+        streams.keep(key, more);
+    }
+    loop {
+        let handed = if last {
+            token.complete()
+        } else {
+            token.complete_part()
+        };
+        match handed {
+            Ok(()) => return,
+            // The worker's queue is full: try again shortly.
+            Err(serve_net::CompleteError::Busy(t)) => {
+                token = t;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // The deadline passed or the client left.
+            Err(_) => {
+                streams.remove(key);
+                return;
+            }
+        }
+    }
+}
+
 impl<G: Gate, E: Render> HttpService for App<G, E> {
     fn call(&self, request: &HttpRequest<'_>, env: &Envelope, reply: &mut HttpReply) -> Outcome {
         self.respond(request, env, None, reply).outcome
@@ -3013,5 +3152,54 @@ mod tests {
         assert!(!Routes::prefix("/blog").matches("/blogger", None));
         assert!(Routes::named(&["a"]).matches("/x", Some("a")));
         assert!(!Routes::named(&["a"]).matches("/x", None));
+    }
+
+    /// Every later part of a large static file read on a reader thread and
+    /// handed over through the reply's token, over a real socket, twice on
+    /// one connection.
+    #[test]
+    fn test_static_file_parts_on_readers() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("web-net-file-readers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let len = (3 << 20) + 7;
+        let data: Vec<u8> = (0..len).map(|i| (i % 253) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &data).unwrap();
+        let mut app = App::builder()
+            .assets(crate::Assets::new("/s", &dir))
+            .build()
+            .unwrap();
+        app.readers = crate::readers::Readers::always(2);
+        let server = app.listen("127.0.0.1:0").unwrap();
+        let mut s = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 64 << 10];
+        for round in 0..2 {
+            write!(s, "GET /s/big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            got.clear();
+            let head_end = loop {
+                if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i;
+                }
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "closed before the head ({round})");
+                got.extend_from_slice(&buf[..n]);
+            };
+            let head = String::from_utf8_lossy(&got[..head_end]).to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 200"), "{head}");
+            assert!(head.contains(&format!("content-length: {len}")), "{head}");
+            let mut body = got[head_end + 4..].to_vec();
+            while body.len() < len {
+                let n = s.read(&mut buf).unwrap();
+                assert!(n > 0, "the body was cut at {} ({round})", body.len());
+                body.extend_from_slice(&buf[..n]);
+            }
+            assert!(body == data, "the file arrived whole ({round})");
+        }
+        server.drain(std::time::Duration::from_secs(5));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
