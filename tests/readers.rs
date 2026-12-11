@@ -1,7 +1,8 @@
 //! The later parts of large replies are read on the application's reader
 //! threads when reads are slow, over real sockets: slow and fast handler
 //! readers, static files, a read error after the head, keep-alive after a
-//! download, and reading on the worker with no readers.
+//! download, reading on the worker with no readers, and serve-net's
+//! in-memory test connections waiting for parts read on reader threads.
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -9,7 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use web_net::{App, Assets, Body, Event, Events, get};
+use serve_net::testing::TestConnection;
+use web_net::{App, Assets, Body, DEFAULT_READERS, Event, Events, get};
 
 const PART: usize = 64 << 10;
 
@@ -247,6 +249,87 @@ fn test_large_static_file_with_readers() {
         assert!(body == expected(len), "the file arrived whole");
     }
     server.drain(Duration::from_secs(5));
+}
+
+#[test]
+fn test_a_test_connection_waits_for_parts_read_on_readers() {
+    let threads = Arc::new(Mutex::new(Vec::new()));
+    let codes = Arc::default();
+    let len = 4 * PART + 9;
+    let app = download_app(DEFAULT_READERS, len, SLOW, None, &threads, &codes);
+    let mut conn = TestConnection::new(app);
+    let mut out = Vec::new();
+    conn.send_into(b"GET /dl HTTP/1.1\r\nHost: localhost\r\n\r\n", &mut out);
+    let end = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    assert!(out.starts_with(b"HTTP/1.1 200"));
+    assert!(out[end + 4..] == expected(len), "the body arrived whole");
+    let moved = threads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| *t == "web-net-reader")
+        .count();
+    assert!(moved > 0, "later parts were read on reader threads");
+
+    // The connection goes on after the download.
+    let mut out = Vec::new();
+    conn.send_into(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", &mut out);
+    assert!(out.starts_with(b"HTTP/1.1 200"));
+    assert!(out.ends_with(b"home"));
+}
+
+/// A slow reader that panics after `good` bytes.
+struct Breaking {
+    good: usize,
+}
+
+impl Read for Breaking {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        std::thread::sleep(SLOW);
+        assert!(self.good > 0, "the reader broke");
+        let n = buf.len().min(self.good);
+        buf[..n].fill(b'b');
+        self.good -= n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn test_a_reader_that_panics_on_a_reader_thread_ends_the_connection() {
+    let codes = Arc::new(Codes::default());
+    let len = 6 * PART;
+    let app = App::builder()
+        .readers(2)
+        .stream_buffer(PART)
+        .events(Arc::clone(&codes))
+        .route(get("/dl", move |cx| {
+            cx.stream(
+                200,
+                "application/octet-stream",
+                Body::from_reader(Breaking { good: 3 * PART }, Some(len as u64)),
+            )
+        }))
+        .build()
+        .unwrap();
+    let mut conn = TestConnection::new(app);
+    let mut out = Vec::new();
+    conn.send_into(b"GET /dl HTTP/1.1\r\nHost: localhost\r\n\r\n", &mut out);
+    let end = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    assert!(out.starts_with(b"HTTP/1.1 200"));
+    assert!(
+        out.len() - (end + 4) < len,
+        "a body cut short never looks complete"
+    );
+    assert!(
+        codes.0.lock().unwrap().contains(&"body.panic"),
+        "the panic is reported"
+    );
 }
 
 #[test]

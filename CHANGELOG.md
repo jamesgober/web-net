@@ -13,6 +13,29 @@
 
 ---
 
+## [0.16.2] - 2026-12-11
+
+Reader threads are on by default.
+
+### Changed
+
+- `DEFAULT_READERS` is now `4`: each app reads slow later parts of large
+  replies (static files over 1 MiB, bodies from `Context::stream`) on four
+  reader threads, so a cold disk or a slow source holds up no other
+  connection on its worker. Fast reads still stay on the worker.
+  `.readers(0)` keeps every part on the worker, as in 0.16.1.
+- Needs serve-net 0.12.5 or later, whose in-memory test connections wait
+  for a part read on another thread, so tests that download through them
+  get the whole body with readers on.
+
+### Fixed
+
+- A reader that panicked while a later part was read on a reader thread
+  ended the connection without reporting it. It now sends the same
+  `body.panic` event as a panic on the worker.
+
+---
+
 ## [0.16.1] - 2026-12-10
 
 Slow downloads no longer hold up the worker.
@@ -662,7 +685,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.1...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.2...HEAD
+[0.16.2]: https://github.com/jamesgober/web-net/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/jamesgober/web-net/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/jamesgober/web-net/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/jamesgober/web-net/compare/v0.14.0...v0.15.0
