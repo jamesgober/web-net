@@ -35,13 +35,14 @@ use crate::{
 /// ```
 pub const DEFAULT_PAGE_LIMIT: usize = 8 << 20;
 
-/// The default number of threads that read the later parts of large
-/// replies, per application (see [`Builder::readers`]).
+/// The default number of threads that read slow later parts of large
+/// replies, per application (see [`Builder::readers`]): none for now, every
+/// part is read on the worker. Four is a good start for a server.
 ///
 /// ```
-/// assert_eq!(web_net::DEFAULT_READERS, 4);
+/// assert_eq!(web_net::DEFAULT_READERS, 0);
 /// ```
-pub const DEFAULT_READERS: usize = 4;
+pub const DEFAULT_READERS: usize = 0;
 
 /// A named point in the pipeline where registered code runs, only for the
 /// routes it registered for. A route with no hooks pays nothing.
@@ -1091,9 +1092,12 @@ impl<G: Gate, E: Render> Builder<G, E> {
     /// The threads that read the later parts of large replies (static files
     /// over [`INLINE_LIMIT`](crate::INLINE_LIMIT), bodies from
     /// [`Context::stream`]) away from serve-net's worker when reads are
-    /// slow (default [`DEFAULT_READERS`], 4; at most 256). A cold disk or a
-    /// slow reader then holds up no other connection on that worker. `0`
-    /// reads every part on the worker.
+    /// slow (at most 256). A cold disk or a slow reader then holds up no
+    /// other connection on that worker. The default,
+    /// [`DEFAULT_READERS`] (`0`), reads every part on the worker; four is a
+    /// good start for a server. The default stays `0` while serve-net's
+    /// in-memory test connections do not wait for a part made on another
+    /// thread, so tests that download through them keep working.
     ///
     /// Every read is timed. After one that took a millisecond or more, the
     /// reply's next part goes to a reader; after a fast one, it is read on

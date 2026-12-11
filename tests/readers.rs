@@ -17,7 +17,7 @@ const PART: usize = 64 << 10;
 /// `delay` for each read, and fails at `fail_at` bytes when set.
 struct Noting {
     at: usize,
-    len: usize,
+    data: Arc<[u8]>,
     delay: Duration,
     fail_at: Option<usize>,
     threads: Arc<Mutex<Vec<String>>>,
@@ -31,10 +31,8 @@ impl Read for Noting {
         if self.fail_at.is_some_and(|f| self.at >= f) {
             return Err(io::Error::other("the disk went away"));
         }
-        let n = buf.len().min(self.len - self.at);
-        for (i, b) in buf[..n].iter_mut().enumerate() {
-            *b = ((self.at + i) % 251) as u8;
-        }
+        let n = buf.len().min(self.data.len() - self.at);
+        buf[..n].copy_from_slice(&self.data[self.at..self.at + n]);
         self.at += n;
         Ok(n)
     }
@@ -66,6 +64,7 @@ fn download_app(
     codes: &Arc<Codes>,
 ) -> App {
     let threads = Arc::clone(threads);
+    let data: Arc<[u8]> = expected(len).into();
     App::builder()
         .readers(readers)
         .stream_buffer(PART)
@@ -73,7 +72,7 @@ fn download_app(
         .route(get("/dl", move |cx| {
             let reader = Noting {
                 at: 0,
-                len,
+                data: Arc::clone(&data),
                 delay,
                 fail_at,
                 threads: Arc::clone(&threads),

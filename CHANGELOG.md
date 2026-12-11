@@ -19,14 +19,17 @@ Slow downloads no longer hold up the worker.
 
 ### Added
 
-- `Builder::readers(threads)` and `DEFAULT_READERS` (4). When a part of a
-  large reply (a static file over 1 MiB, a body from `Context::stream`)
-  takes a millisecond or more to read, the next part is read on one of the
-  application's reader threads and handed back to serve-net, so a cold
-  disk or a slow source holds up no other connection on that worker. Fast
-  reads stay on the worker, where they cost less than the hand-off. `0`
-  keeps every read on the worker. The first part is always read on the
+- `Builder::readers(threads)`. With reader threads, when a part of a large
+  reply (a static file over 1 MiB, a body from `Context::stream`) takes a
+  millisecond or more to read, the next part is read on one of them and
+  handed back to serve-net, so a cold disk or a slow source holds up no
+  other connection on that worker. Fast reads stay on the worker, where
+  they cost less than the hand-off. The first part is always read on the
   worker, so a failure before the reply starts still gets its error page.
+  The default (`DEFAULT_READERS`) is `0`, every part on the worker as
+  before; `.readers(4)` is a good start for a server. The default stays
+  `0` while serve-net's in-memory test connections do not wait for a part
+  made on another thread.
 
 ### Changed
 
