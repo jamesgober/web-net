@@ -592,7 +592,7 @@ assert!(text.contains("content-range: bytes 999900-999999/1000000"));
 | `Body::len()`, `is_empty()` | the length, when known |
 | `Context::stream(status, content_type, body)` | the reply; the last writer a handler calls wins |
 | `Builder::stream_buffer(bytes)` | the buffer each such reply reads into, 1 KiB to 16 MiB (`DEFAULT_STREAM_BUFFER`, 64 KiB) |
-| `Builder::readers(threads)` | the threads that read later parts when reads are slow, for streams and large static files, 0 to 256; the default (`DEFAULT_READERS`) is `0`, every part on the worker; 4 is a good start for a server |
+| `Builder::readers(threads)` | the threads that read later parts when reads are slow, for streams and large static files, 0 to 256 (`DEFAULT_READERS`, 4); `0` reads every part on the worker |
 
 - **Framing**: a body of known length carries `Content-Length` (for a
   `206`, the length of the range); one of unknown length goes out chunked.
@@ -608,7 +608,7 @@ assert!(text.contains("content-range: bytes 999900-999999/1000000"));
 - **`HEAD`** sends the fields only, with `Content-Length` when the length
   is known; the reader is never read.
 - **Where the reader runs**: the first part on the worker serving the
-  connection. With reader threads (`Builder::readers`, none by default),
+  connection. With reader threads (`Builder::readers`, 4 by default),
   every read is timed: after one that took a millisecond or more, the next
   part is read on one of them and handed back to serve-net, so a slow disk or a
   slow source holds up no other connection on that worker. After a fast

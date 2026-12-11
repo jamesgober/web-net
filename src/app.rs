@@ -36,13 +36,12 @@ use crate::{
 pub const DEFAULT_PAGE_LIMIT: usize = 8 << 20;
 
 /// The default number of threads that read slow later parts of large
-/// replies, per application (see [`Builder::readers`]): none for now, every
-/// part is read on the worker. Four is a good start for a server.
+/// replies, per application (see [`Builder::readers`]).
 ///
 /// ```
-/// assert_eq!(web_net::DEFAULT_READERS, 0);
+/// assert_eq!(web_net::DEFAULT_READERS, 4);
 /// ```
-pub const DEFAULT_READERS: usize = 0;
+pub const DEFAULT_READERS: usize = 4;
 
 /// A named point in the pipeline where registered code runs, only for the
 /// routes it registered for. A route with no hooks pays nothing.
@@ -1092,12 +1091,9 @@ impl<G: Gate, E: Render> Builder<G, E> {
     /// The threads that read the later parts of large replies (static files
     /// over [`INLINE_LIMIT`](crate::INLINE_LIMIT), bodies from
     /// [`Context::stream`]) away from serve-net's worker when reads are
-    /// slow (at most 256). A cold disk or a slow reader then holds up no
-    /// other connection on that worker. The default,
-    /// [`DEFAULT_READERS`] (`0`), reads every part on the worker; four is a
-    /// good start for a server. The default stays `0` while serve-net's
-    /// in-memory test connections do not wait for a part made on another
-    /// thread, so tests that download through them keep working.
+    /// slow (default [`DEFAULT_READERS`], 4; at most 256). A cold disk or a
+    /// slow reader then holds up no other connection on that worker. `0`
+    /// reads every part on the worker.
     ///
     /// Every read is timed. After one that took a millisecond or more, the
     /// reply's next part goes to a reader; after a fast one, it is read on
@@ -1917,8 +1913,15 @@ impl<G: Gate, E: Render> App<G, E> {
         let streams = Arc::clone(&self.streams);
         let job: crate::readers::Job = Box::new(move || {
             let _place = place;
-            let (outcome, more) = read_part(ongoing, token.reply(), &failed);
-            hand_over(token, outcome, more, &streams, key);
+            let read = catch_unwind(AssertUnwindSafe(|| {
+                read_part(ongoing, token.reply(), &failed)
+            }));
+            match read {
+                Ok((outcome, more)) => hand_over(token, outcome, more, &streams, key),
+                // The head has left, so no page can follow it: dropping the
+                // token ends the connection, as a panic on the worker does.
+                Err(_) => failed.event(EventKind::Panicked, None, "body.panic", None),
+            }
         });
         if let Err(job) = self.readers.run(job) {
             // No reader thread could start: read it here.
@@ -2904,10 +2907,20 @@ impl PartFailed {
         code: &'static str,
         source: Option<&(dyn std::error::Error + 'static)>,
     ) {
+        self.event(EventKind::Failed, Some(route), code, source);
+    }
+
+    fn event(
+        &self,
+        kind: EventKind,
+        route: Option<&str>,
+        code: &'static str,
+        source: Option<&(dyn std::error::Error + 'static)>,
+    ) {
         let event = Event {
-            kind: EventKind::Failed,
+            kind,
             id: self.id,
-            route: Some(route),
+            route,
             status: 500,
             code,
             source,
