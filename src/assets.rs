@@ -60,6 +60,8 @@ pub(crate) struct Stream {
     modified: Option<SystemTime>,
     start: u64,
     total: u64,
+    /// The last part's read was slow: the next goes to a reader.
+    pub(crate) slow: bool,
 }
 
 /// A reply going out in parts: a static file, or a handler's body read
@@ -67,6 +69,16 @@ pub(crate) struct Stream {
 pub(crate) enum Ongoing {
     File(Stream),
     Reader(crate::body::Reading),
+}
+
+impl Ongoing {
+    /// Whether its last read was slow.
+    pub(crate) fn slow(&self) -> bool {
+        match self {
+            Ongoing::File(s) => s.slow,
+            Ongoing::Reader(r) => r.slow,
+        }
+    }
 }
 
 /// The replies in parts of one application, by connection and request.
@@ -132,11 +144,10 @@ thread_local! {
 pub(crate) fn next_part(
     streams: &Streams,
     key: StreamKey,
-    stream: Stream,
+    mut stream: Stream,
     reply: &mut HttpReply,
 ) -> Outcome {
-    let sent = reply.stream_sized(stream.total).sent();
-    let outcome = send_part(&stream, sent, reply);
+    let outcome = file_part(&mut stream, reply);
     if outcome == Outcome::More {
         streams.keep(key, Ongoing::File(stream));
     }
@@ -688,6 +699,7 @@ pub(crate) fn serve(
         modified: found.modified,
         start,
         total: len,
+        slow: false,
     };
     let fields = |reply: &mut HttpReply| {
         head(reply, status);
@@ -756,14 +768,20 @@ pub(crate) fn serve(
     Ok(next_part(streams, key, stream, reply))
 }
 
-fn send_part(stream: &Stream, sent: u64, reply: &mut HttpReply) -> Outcome {
+/// Reads the file's next part into `reply`, after what it has sent, and
+/// notes whether the read was slow.
+pub(crate) fn file_part(stream: &mut Stream, reply: &mut HttpReply) -> Outcome {
+    let sent = reply.stream_sized(stream.total).sent();
     if sent >= stream.total {
         return Outcome::Done;
     }
     let want = (stream.total - sent).min(PART as u64) as usize;
     PART_BUF.with(|buf| {
         let mut buf = buf.borrow_mut();
-        if read_into(stream, stream.start + sent, want, &mut buf).is_none() {
+        let (read, slow) =
+            crate::readers::timed(|| read_into(stream, stream.start + sent, want, &mut buf));
+        stream.slow = slow;
+        if read.is_none() {
             return ABORT;
         }
         reply.stream_sized(stream.total).send(&buf);
@@ -868,6 +886,7 @@ mod tests {
             modified: None,
             start: 0,
             total: 1,
+            slow: false,
         }
     }
 
