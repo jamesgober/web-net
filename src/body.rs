@@ -220,7 +220,7 @@ impl Reading {
 
     /// Reads the next part into the buffer, and notes whether it was slow.
     pub(crate) fn fill(&mut self) -> io::Result<Part> {
-        let (part, slow) = crate::readers::timed(|| self.read_part());
+        let (part, slow) = crate::pool::timed(|| self.read_part());
         self.slow = slow;
         part
     }

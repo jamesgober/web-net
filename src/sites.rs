@@ -165,14 +165,51 @@ impl<G: Gate, E: Render> Sites<G, E> {
     ) -> Served {
         match self.pick(req) {
             Some(app) => app.respond(req, env, who, reply),
-            None => {
-                reply.text(421, "no site is configured");
-                Served {
-                    outcome: Outcome::Done,
-                    route: None,
-                    cache: crate::Cacheable::No,
-                }
-            }
+            None => Self::no_site(reply),
+        }
+    }
+
+    /// As [`respond`](Self::respond), with the front's identity handed over
+    /// to the picked site, as [`App::respond_owned`] does.
+    ///
+    /// ```
+    /// use serve_net::{Envelope, HttpReply, HttpRequest, HttpService, Outcome};
+    /// use web_net::{App, Guest, Sites, WorkClass, get};
+    ///
+    /// struct Front(Sites);
+    /// impl HttpService for Front {
+    ///     fn call(&self, req: &HttpRequest<'_>, env: &Envelope, reply: &mut HttpReply) -> Outcome {
+    ///         self.0.respond_owned(req, env, Guest, reply).outcome
+    ///     }
+    /// }
+    ///
+    /// let app = App::builder()
+    ///     .route(get("/report", |cx| cx.text(200, "report")).work(WorkClass::Io))
+    ///     .build()?;
+    /// let front = Front(Sites::new().site(app));
+    /// let r = serve_net::testing::respond(&front, b"GET /report HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    /// assert_eq!(r.text(), "report");
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    pub fn respond_owned(
+        &self,
+        req: &HttpRequest<'_>,
+        env: &Envelope,
+        who: G::Identity,
+        reply: &mut HttpReply,
+    ) -> Served {
+        match self.pick(req) {
+            Some(app) => app.respond_owned(req, env, who, reply),
+            None => Self::no_site(reply),
+        }
+    }
+
+    fn no_site(reply: &mut HttpReply) -> Served {
+        reply.text(421, "no site is configured");
+        Served {
+            outcome: Outcome::Done,
+            route: None,
+            cache: crate::Cacheable::No,
         }
     }
 }

@@ -43,6 +43,29 @@ pub const DEFAULT_PAGE_LIMIT: usize = 8 << 20;
 /// ```
 pub const DEFAULT_READERS: usize = 4;
 
+/// The default `Io` pool (see [`Builder::pool`]): 16 threads and 64 places
+/// in its queue.
+///
+/// ```
+/// assert_eq!(web_net::DEFAULT_IO_POOL, (16, 64));
+/// ```
+pub const DEFAULT_IO_POOL: (usize, usize) = (16, 64);
+
+/// The most threads in one pool.
+const MAX_POOL_THREADS: usize = 1024;
+
+/// The most places in one pool's queue.
+const MAX_POOL_QUEUE: usize = 65_536;
+
+/// The default `Cpu` pool: a thread for every two cores (at least one), so
+/// a crowd of slow requests never takes every core from the request
+/// threads, and twice as many places as threads in its queue.
+fn default_cpu_pool() -> (usize, usize) {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    let threads = (cores / 2).max(1);
+    (threads, threads * 2)
+}
+
 /// A named point in the pipeline where registered code runs, only for the
 /// routes it registered for. A route with no hooks pays nothing.
 ///
@@ -363,6 +386,13 @@ struct Endpoint {
 /// # Ok::<(), web_net::BuildError>(())
 /// ```
 pub struct App<G: Gate = Open, E: Render = NoRender> {
+    /// Shared with the jobs of the work pools, which run after `call`
+    /// returned.
+    pub(crate) parts: Arc<AppParts<G, E>>,
+}
+
+/// What an [`App`] holds.
+pub(crate) struct AppParts<G: Gate, E: Render> {
     gate: G,
     shared: Shared<E>,
     site: Site,
@@ -372,8 +402,11 @@ pub struct App<G: Gate = Open, E: Render = NoRender> {
     allow_all: Box<str>,
     assets: Vec<Assets>,
     health: Vec<(Box<str>, Health)>,
-    streams: Arc<assets::Streams>,
-    readers: crate::readers::Readers,
+    pub(crate) streams: Arc<assets::Streams>,
+    readers: crate::pool::Readers,
+    /// The pools of routes marked `WorkClass::Cpu` and `WorkClass::Io`.
+    pub(crate) cpu: crate::pool::Work,
+    pub(crate) io: crate::pool::Work,
 }
 
 impl App<Open> {
@@ -459,6 +492,10 @@ pub struct Builder<G: Gate, E: Render = NoRender> {
     page_limit: usize,
     stream_buffer: usize,
     readers: usize,
+    /// Threads and waiting places of the work pools; `None` for the
+    /// defaults.
+    cpu_pool: Option<(usize, usize)>,
+    io_pool: Option<(usize, usize)>,
     sign_in: Option<String>,
     challenge: String,
     wipe: bool,
@@ -486,6 +523,8 @@ impl<G: Gate, E: Render> Builder<G, E> {
             page_limit: DEFAULT_PAGE_LIMIT,
             stream_buffer: crate::DEFAULT_STREAM_BUFFER,
             readers: DEFAULT_READERS,
+            cpu_pool: None,
+            io_pool: None,
             sign_in: None,
             challenge: "Session".into(),
             wipe: false,
@@ -1114,6 +1153,80 @@ impl<G: Gate, E: Render> Builder<G, E> {
         self
     }
 
+    /// The pool that runs the handlers of routes marked `class`
+    /// ([`WorkClass::Cpu`] or [`WorkClass::Io`], see
+    /// [`Route::work`](crate::Route::work)): `threads` threads, and `queue`
+    /// requests waiting for one. A slow handler then holds up no other
+    /// request on serve-net's worker.
+    ///
+    /// The gate, the route's rules, the checkpoint and the CSRF check run
+    /// on the worker first, so a refused request never takes a place. When
+    /// every thread is busy and every place in the queue is taken, the
+    /// request is answered at once with 503 and `Retry-After: 1`. The two
+    /// pools never lend each other threads, and their threads start with
+    /// the first request that needs them.
+    ///
+    /// Every pool is fair. No client holds more than a quarter of its places
+    /// (threads and queue together), counted by the client address or by the
+    /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). A
+    /// request starts only while its client runs fewer requests than threads
+    /// stand idle (a /48 three times that), so, from 2 threads up, one busy
+    /// client leaves threads for the next: of 16 threads one address alone
+    /// runs at most 8 requests that are not vouched, a second 4, then 2, 1
+    /// and 1. A few clients busy at once use about k/(k+1) of
+    /// the threads while their requests wait; give the pool more threads if
+    /// one client needs more, or, for one big client of the program's own,
+    /// no client key at all ([`PoolClaim::shared`](crate::PoolClaim::shared)).
+    /// A quarter more places, on top, wait only for requests the gate vouches
+    /// for; those are counted apart and go ahead of the rest, except that one
+    /// other request goes after every three of them, and from 4 threads up a
+    /// thread is kept for them.
+    ///
+    /// Sizes: the line is meant for up to about 640 waiting requests per
+    /// pool, since choosing the next one looks through those waiting.
+    /// serve-net parks at most 4,096 deferred requests per worker by default
+    /// and answers 503 past that, and each waiting request holds a copy of
+    /// its body.
+    ///
+    /// Defaults: `Cpu` has a thread for every two cores (at least one), so
+    /// slow handlers never take every core from the request threads, and
+    /// twice as many places in its queue. `Io` has [`DEFAULT_IO_POOL`] (16
+    /// threads, 64 places). `threads` `0` runs that class on the worker. At
+    /// most 1,024 threads and 65,536 places.
+    ///
+    /// Which class: `Cpu` for work that computes without bound (rendering a
+    /// large report, resizing an image). `Io` for work that waits (a
+    /// database, another service), including work that computes only behind
+    /// a cap of its own that may make it wait, since a waiting thread costs
+    /// little. Work shorter than about 50 µs belongs inline, unmarked: the
+    /// hand-off to a pool and back costs more than it saves.
+    ///
+    /// ```
+    /// use serve_net::WorkClass;
+    /// use web_net::{App, get};
+    ///
+    /// let app = App::builder()
+    ///     .pool(WorkClass::Cpu, 4, 8)
+    ///     .route(get("/report", |cx| cx.text(200, "report")).work(WorkClass::Cpu))
+    ///     .build()?;
+    /// let r = serve_net::testing::respond(&app, b"GET /report HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    /// assert_eq!(r.text(), "report");
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn pool(mut self, class: WorkClass, threads: usize, queue: usize) -> Self {
+        match class {
+            WorkClass::Cpu => self.cpu_pool = Some((threads, queue)),
+            WorkClass::Io => self.io_pool = Some((threads, queue)),
+            _ => self.early.push(Problem {
+                subject: "pool".into(),
+                message: "a pool is for WorkClass::Cpu or WorkClass::Io; Quick runs on the worker"
+                    .into(),
+            }),
+        }
+        self
+    }
+
     /// Zero the reply buffers web-net reuses after every request, so one
     /// visitor's page never lingers in memory another request reuses. Costs
     /// one pass over the bytes written.
@@ -1207,6 +1320,14 @@ impl<G: Gate, E: Render> Builder<G, E> {
         }
         if self.readers > 256 {
             problem("readers", "at most 256 reader threads".into());
+        }
+        for (threads, queue) in [self.cpu_pool, self.io_pool].into_iter().flatten() {
+            if threads > MAX_POOL_THREADS {
+                problem("pool", "at most 1,024 threads in a pool".into());
+            }
+            if queue > MAX_POOL_QUEUE {
+                problem("pool", "at most 65,536 places in a pool's queue".into());
+            }
         }
         if self.challenge.is_empty() || !self.challenge.bytes().all(|b| (0x20..0x7f).contains(&b)) {
             problem("www_authenticate", "the value must be visible ASCII".into());
@@ -1442,37 +1563,59 @@ impl<G: Gate, E: Render> Builder<G, E> {
             set.write_allow(&mut v);
             e.allow = String::from_utf8(v).unwrap_or_default().into();
         }
+        let (cpu_threads, cpu_queue) = self.cpu_pool.unwrap_or_else(default_cpu_pool);
+        let (io_threads, io_queue) = self.io_pool.unwrap_or(DEFAULT_IO_POOL);
+        // A pool smaller than the gate needs shows only under load: refuse
+        // it here, in one line.
+        for (class, name, threads) in [
+            (WorkClass::Cpu, "Cpu", cpu_threads),
+            (WorkClass::Io, "Io", io_threads),
+        ] {
+            let need = self.gate.pool_needs(class);
+            if need > threads && entries.iter().any(|e| e.work == class) {
+                problem(
+                    "pool",
+                    format!(
+                        "the gate needs {need} threads for {name} work and the {name} pool has {threads}; raise it with Builder::pool(WorkClass::{name}, {need}, ..) or make the gate need fewer"
+                    ),
+                );
+            }
+        }
         if !problems.is_empty() {
             return Err(BuildError::new(problems));
         }
         let mut v = Vec::new();
         all.with(Method::Options).write_allow(&mut v);
         Ok(App {
-            gate: self.gate,
-            shared: Shared {
-                render: self.render,
-                checkpoint: self.checkpoint,
-                events: Arc::from(self.events),
-                page_limit: self.page_limit,
-                stream_buffer: self.stream_buffer,
-                base: base.into(),
-                sign_in: self.sign_in.map(Into::into),
-                challenge: self.challenge.into(),
-                wipe: self.wipe,
-                security: self.security,
-                csrf,
-                redirect_hosts: self.redirect_hosts,
-                compression: self.compression,
-            },
-            site: self.site,
-            trie,
-            endpoints,
-            entries,
-            allow_all: String::from_utf8(v).unwrap_or_default().into(),
-            assets,
-            health,
-            streams: Arc::default(),
-            readers: crate::readers::Readers::new(self.readers),
+            parts: Arc::new(AppParts {
+                gate: self.gate,
+                shared: Shared {
+                    render: self.render,
+                    checkpoint: self.checkpoint,
+                    events: Arc::from(self.events),
+                    page_limit: self.page_limit,
+                    stream_buffer: self.stream_buffer,
+                    base: base.into(),
+                    sign_in: self.sign_in.map(Into::into),
+                    challenge: self.challenge.into(),
+                    wipe: self.wipe,
+                    security: self.security,
+                    csrf,
+                    redirect_hosts: self.redirect_hosts,
+                    compression: self.compression,
+                },
+                site: self.site,
+                trie,
+                endpoints,
+                entries,
+                allow_all: String::from_utf8(v).unwrap_or_default().into(),
+                assets,
+                health,
+                streams: Arc::default(),
+                readers: crate::pool::Readers::new(self.readers),
+                cpu: crate::pool::Work::new("web-net-cpu", cpu_threads, cpu_threads + cpu_queue),
+                io: crate::pool::Work::new("web-net-io", io_threads, io_threads + io_queue),
+            }),
         })
     }
 }
@@ -1523,6 +1666,8 @@ impl<G: Gate> Builder<G, NoRender> {
         b.page_limit = self.page_limit;
         b.stream_buffer = self.stream_buffer;
         b.readers = self.readers;
+        b.cpu_pool = self.cpu_pool;
+        b.io_pool = self.io_pool;
         b.sign_in = self.sign_in;
         b.challenge = self.challenge;
         b.wipe = self.wipe;
@@ -1669,6 +1814,14 @@ impl<G: Gate, E: Render> App<G, E> {
     /// of downloads the client dropped are freed only there. Without it they
     /// accumulate until new large-file replies are refused with 503.
     ///
+    /// A wrapper passes the outcome on as it is. `Outcome::Deferred` means
+    /// the reply is finished on another thread (a route marked `Cpu` or
+    /// `Io`, a download part read on a reader thread): the reply the wrapper
+    /// holds is then empty and must not be written to. With `who` given, the
+    /// identity is only lent, so a route marked `Cpu` or `Io` runs here, on
+    /// the caller's thread; [`respond_owned`](Self::respond_owned) hands it
+    /// over so that such a route runs on its pool.
+    ///
     /// ```
     /// use serve_net::{Envelope, HttpReply, HttpRequest, HttpService, Outcome};
     /// use web_net::{App, Guest, get};
@@ -1693,6 +1846,54 @@ impl<G: Gate, E: Render> App<G, E> {
         who: Option<&G::Identity>,
         reply: &mut HttpReply,
     ) -> Served {
+        let given = match who {
+            Some(w) => Given::Lent(w),
+            None => Given::Gate,
+        };
+        self.serve(req, env, given, reply)
+    }
+
+    /// As [`respond`](Self::respond) with an identity the wrapper made, but
+    /// handed over: a route marked `Cpu` or `Io` takes it to its pool and
+    /// answers there, returning `Outcome::Deferred`, which the wrapper
+    /// passes on as it is. The gate's `authenticate` is not called and its
+    /// cookie is not written; the wrapper writes its own.
+    ///
+    /// ```
+    /// use serve_net::{Envelope, HttpReply, HttpRequest, HttpService, Outcome, WorkClass};
+    /// use web_net::{App, Guest, get};
+    ///
+    /// struct Front(App);
+    /// impl HttpService for Front {
+    ///     fn call(&self, req: &HttpRequest<'_>, env: &Envelope, reply: &mut HttpReply) -> Outcome {
+    ///         self.0.respond_owned(req, env, Guest, reply).outcome
+    ///     }
+    /// }
+    ///
+    /// let app = App::builder()
+    ///     .route(get("/report", |cx| cx.text(200, "report")).work(WorkClass::Io))
+    ///     .build()?;
+    /// let r = serve_net::testing::respond(&Front(app), b"GET /report HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    /// assert_eq!(r.text(), "report");
+    /// # Ok::<(), web_net::BuildError>(())
+    /// ```
+    pub fn respond_owned(
+        &self,
+        req: &HttpRequest<'_>,
+        env: &Envelope,
+        who: G::Identity,
+        reply: &mut HttpReply,
+    ) -> Served {
+        self.serve(req, env, Given::Owned(who), reply)
+    }
+
+    fn serve(
+        &self,
+        req: &HttpRequest<'_>,
+        env: &Envelope,
+        given: Given<'_, G::Identity>,
+        reply: &mut HttpReply,
+    ) -> Served {
         let mut report = Served {
             outcome: Outcome::Done,
             route: None,
@@ -1703,7 +1904,7 @@ impl<G: Gate, E: Render> App<G, E> {
         // checkpoint, a readiness check, identity methods). Whatever the
         // reply held is discarded and the built-in 500 goes out instead.
         match catch_unwind(AssertUnwindSafe(|| {
-            self.run(req, env, who, reply, &mut report)
+            self.run(req, env, given, reply, &mut report)
         })) {
             Ok(outcome) => report.outcome = outcome,
             Err(_) if reply.parts().is_streamed() => {
@@ -1773,13 +1974,13 @@ impl<G: Gate, E: Render> App<G, E> {
         else {
             return none;
         };
-        let Some((ep, _)) = self.trie.find(&path) else {
+        let Some((ep, _)) = self.parts.trie.find(&path) else {
             return none;
         };
         match self.entry_for(ep as usize, head.method()) {
             Some(i) => Classified {
                 route: Some(RouteId(i)),
-                work: self.entries[i as usize].work,
+                work: self.parts.entries[i as usize].work,
             },
             None => none,
         }
@@ -1795,7 +1996,7 @@ impl<G: Gate, E: Render> App<G, E> {
     ) -> std::result::Result<(), Denial> {
         let mut first = None;
         for i in endpoint.methods.iter().flatten() {
-            let entry = &self.entries[*i as usize];
+            let entry = &self.parts.entries[*i as usize];
             let rules = match &entry.access {
                 Access::Rules(rules) => rules,
                 _ => return Ok(()),
@@ -1803,7 +2004,7 @@ impl<G: Gate, E: Render> App<G, E> {
             req.route = Some(&entry.pattern);
             match rules
                 .iter()
-                .try_for_each(|r| self.gate.authorize(who, r, req))
+                .try_for_each(|r| self.parts.gate.authorize(who, r, req))
             {
                 Ok(()) => return Ok(()),
                 Err(d) => {
@@ -1851,12 +2052,18 @@ impl<G: Gate, E: Render> App<G, E> {
             }
         };
         let head = http.method() == Method::Head;
-        if !head && !self.streams.room() {
+        if !head && !self.parts.streams.room() {
             return Err((503, "body.busy", None));
         }
         let route = route.unwrap_or("");
-        let mut reading = Reading::new(body, start, remaining, self.shared.stream_buffer, route)
-            .map_err(|e| (500, "body.read", Some(e)))?;
+        let mut reading = Reading::new(
+            body,
+            start,
+            remaining,
+            self.parts.shared.stream_buffer,
+            route,
+        )
+        .map_err(|e| (500, "body.read", Some(e)))?;
         if head {
             return Ok(Some(First::Empty(reading)));
         }
@@ -1881,7 +2088,9 @@ impl<G: Gate, E: Render> App<G, E> {
                     return Outcome::Done;
                 }
                 let key = (env.connection().get(), env.seq().get());
-                self.streams.keep(key, assets::Ongoing::Reader(reading));
+                self.parts
+                    .streams
+                    .keep(key, assets::Ongoing::Reader(reading));
                 Outcome::More
             }
         }
@@ -1895,23 +2104,23 @@ impl<G: Gate, E: Render> App<G, E> {
         let key = (env.connection().get(), env.seq().get());
         // The record is gone: end the connection rather than send anything
         // else inside this reply.
-        let Some(ongoing) = self.streams.take(key) else {
+        let Some(ongoing) = self.parts.streams.take(key) else {
             return assets::ABORT;
         };
         let failed = PartFailed {
-            events: Arc::clone(&self.shared.events),
+            events: Arc::clone(&self.parts.shared.events),
             id: RequestId::of(env),
         };
-        let Some(place) = self.readers.place(ongoing.slow()) else {
+        let Some(place) = self.parts.readers.place(ongoing.slow()) else {
             let (outcome, more) = read_part(ongoing, reply, &failed);
             if let Some(more) = more {
-                self.streams.keep(key, more);
+                self.parts.streams.keep(key, more);
             }
             return outcome;
         };
         let mut token = reply.defer();
-        let streams = Arc::clone(&self.streams);
-        let job: crate::readers::Job = Box::new(move || {
+        let streams = Arc::clone(&self.parts.streams);
+        let job: crate::pool::Job = Box::new(move || {
             let _place = place;
             let read = catch_unwind(AssertUnwindSafe(|| {
                 read_part(ongoing, token.reply(), &failed)
@@ -1923,7 +2132,7 @@ impl<G: Gate, E: Render> App<G, E> {
                 Err(_) => failed.event(EventKind::Panicked, None, "body.panic", None),
             }
         });
-        if let Err(job) = self.readers.run(job) {
+        if let Err(job) = self.parts.readers.run(job) {
             // No reader thread could start: read it here.
             job();
         }
@@ -1932,7 +2141,8 @@ impl<G: Gate, E: Render> App<G, E> {
 
     /// What a request held once it is over, for `HttpService::done`.
     pub(crate) fn forget(&self, env: &Envelope) {
-        self.streams
+        self.parts
+            .streams
             .remove((env.connection().get(), env.seq().get()));
     }
 
@@ -1948,11 +2158,11 @@ impl<G: Gate, E: Render> App<G, E> {
     /// ```
     #[must_use]
     pub fn gate(&self) -> &G {
-        &self.gate
+        &self.parts.gate
     }
 
     fn entry_for(&self, ep: usize, m: Method) -> Option<u32> {
-        let methods = &self.endpoints[ep].methods;
+        let methods = &self.parts.endpoints[ep].methods;
         match m {
             Method::Other => None,
             Method::Head => {
@@ -1971,7 +2181,7 @@ impl<G: Gate, E: Render> App<G, E> {
         scheme: Scheme,
         quiet: bool,
     ) -> Placed<'a> {
-        let site = &self.site;
+        let site = &self.parts.site;
         let authority = authority.unwrap_or("");
         let (full, host_only) = host_parts(authority);
         let listed = |list: &[Box<str>]| host_listed(list, full, host_only);
@@ -2004,7 +2214,7 @@ impl<G: Gate, E: Render> App<G, E> {
             Ok(c) => c,
             Err(e) => return Placed::Refuse(400, e.code(), Some(e)),
         };
-        let base = self.shared.base.as_ref();
+        let base = self.parts.shared.base.as_ref();
         let c: &str = &canon;
         let rel_start = if base.is_empty() {
             0
@@ -2017,7 +2227,7 @@ impl<G: Gate, E: Render> App<G, E> {
         };
         let rel = &c[rel_start..];
         let mut fixed: Option<String> = None;
-        let health = self.health.iter().any(|(p, _)| p.as_ref() == rel);
+        let health = self.parts.health.iter().any(|(p, _)| p.as_ref() == rel);
         if rel.is_empty() {
             fixed = Some("/".into());
         } else if rel.len() > 1 && !health {
@@ -2067,7 +2277,7 @@ impl<G: Gate, E: Render> App<G, E> {
         &self,
         http: &HttpRequest<'_>,
         env: &Envelope,
-        who: Option<&G::Identity>,
+        given: Given<'_, G::Identity>,
         reply: &mut HttpReply,
         report: &mut Served,
     ) -> Outcome {
@@ -2087,7 +2297,7 @@ impl<G: Gate, E: Render> App<G, E> {
         if raw_path == "*" {
             // The host is checked as for any request: `OPTIONS *` to a host
             // the site does not serve is a 421 too.
-            if self.claim(authority, &self.shared.base).is_none() {
+            if self.claim(authority, &self.parts.shared.base).is_none() {
                 self.refuse(
                     421,
                     "host.unknown",
@@ -2100,7 +2310,9 @@ impl<G: Gate, E: Render> App<G, E> {
                 return Outcome::Done;
             }
             if method == Method::Options {
-                reply.status(204).header("allow", self.allow_all.as_bytes());
+                reply
+                    .status(204)
+                    .header("allow", self.parts.allow_all.as_bytes());
                 self.secure(reply, at.tls, |_| false);
             } else {
                 self.refuse(
@@ -2150,7 +2362,7 @@ impl<G: Gate, E: Render> App<G, E> {
             return outcome;
         }
 
-        let req = Request {
+        let mut req = Request {
             http,
             env,
             path: &path,
@@ -2160,99 +2372,251 @@ impl<G: Gate, E: Render> App<G, E> {
             json: at.json,
         };
 
-        // Authentication, unless the caller did it.
-        let owned;
-        let owned_here = who.is_none();
-        let who: &G::Identity = match who {
-            Some(w) => w,
-            None => match self.gate.authenticate(&req) {
-                Ok(w) => {
-                    owned = w;
-                    &owned
+        // Authentication, unless the caller did it. The gate's cookie is
+        // written only for an identity the gate made.
+        let ours = matches!(given, Given::Gate);
+        let movable = !matches!(given, Given::Lent(_));
+        let mut owned: Option<G::Identity> = None;
+        let pooled = 'here: {
+            let who: &G::Identity = match given {
+                Given::Lent(w) => w,
+                Given::Owned(w) => owned.insert(w),
+                Given::Gate => match self.parts.gate.authenticate(&req) {
+                    Ok(w) => owned.insert(w),
+                    Err(d) => {
+                        self.deny(d, &req, reply);
+                        return Outcome::Done;
+                    }
+                },
+            };
+            let mut gate_cookie = if ours { who.set_cookie() } else { None };
+            let outcome = match self.routed(http, env, at, &mut req, who, reply, report) {
+                Ok((idx, caps)) => {
+                    let entry = &self.parts.entries[idx];
+                    // A route marked Cpu or Io runs on its pool, with the
+                    // identity moved there. An identity the caller lent
+                    // cannot move: that request runs here.
+                    if movable && self.pool_of(entry.work).is_some() {
+                        // How the request may use the pool is the gate's
+                        // call, made here on the request thread.
+                        let claim = self.parts.gate.pool_claim(who, &req);
+                        break 'here (idx, caps, claim);
+                    }
+                    self.run_handler(
+                        entry,
+                        req,
+                        who,
+                        caps,
+                        &mut gate_cookie,
+                        reply,
+                        &mut report.cache,
+                    )
                 }
-                Err(d) => {
-                    self.deny(d, &req, reply);
-                    return Outcome::Done;
-                }
-            },
+                Err(outcome) => outcome,
+            };
+            // The gate's own cookie (a dead session cleared, a pre-session id
+            // set) leaves on every exit after authentication, once. A
+            // handler's reply wrote it already, before the handler's own
+            // fields (so a fresh session cookie set by the handler wins);
+            // every other exit writes it here. A caller that authenticated
+            // itself writes its own.
+            if let Some(c) = gate_cookie {
+                reply.header("set-cookie", c.as_bytes());
+                report.cache = Cacheable::No;
+            }
+            return outcome;
         };
-
-        let mut gate_cookie = if owned_here { who.set_cookie() } else { None };
-        let outcome = self.routed(http, env, at, req, who, &mut gate_cookie, reply, report);
-        // The gate's own cookie (a dead session cleared, a pre-session id
-        // set) leaves on every exit after authentication, once. A handler's
-        // reply wrote it already, before the handler's own fields (so a
-        // fresh session cookie set by the handler wins); every other exit
-        // writes it here. A caller that authenticated itself writes its own.
-        if let Some(c) = gate_cookie {
-            reply.header("set-cookie", c.as_bytes());
-            report.cache = Cacheable::No;
-        }
-        outcome
+        let Some(who) = owned else {
+            // Only an owned identity is sent to a pool.
+            return Outcome::Close;
+        };
+        report.cache = Cacheable::No;
+        self.queue(pooled, (who, ours), http, at, &path, host_raw, reply)
     }
 
-    /// Steps 4 onward: route, method, authorization, CSRF, the handler.
-    #[allow(clippy::too_many_arguments)]
-    fn routed<'r>(
-        &'r self,
-        http: &HttpRequest<'_>,
-        env: &Envelope,
-        at: At<'_>,
-        mut req: Request<'r>,
-        who: &G::Identity,
-        gate_cookie: &mut Option<&str>,
-        reply: &mut HttpReply,
-        report: &mut Served,
-    ) -> Outcome {
-        let method = http.method();
-        let path = req.path;
-        let host_raw = req.host;
-        // Route and method.
-        let Some((ep, caps)) = self.trie.find(path) else {
-            self.refuse(404, "route.none", EventKind::Refused, None, None, at, reply);
-            return Outcome::Done;
-        };
-        let endpoint = &self.endpoints[ep as usize];
-        let Some(idx) = self.entry_for(ep as usize, method) else {
-            // The method answers (405, `OPTIONS`) say the path exists, so
-            // they go only to someone who may use one of its methods: a
-            // route the gate hides reads as missing for every method.
-            if let Err(d) = self.may_use_any(endpoint, who, &mut req) {
-                self.deny(d, &req, reply);
-                return Outcome::Done;
-            }
-            if method == Method::Options {
-                reply.status(204).header("allow", endpoint.allow.as_bytes());
-                self.secure(reply, at.tls, |_| false);
-                return Outcome::Done;
-            }
-            let status = if method == Method::Other { 501 } else { 405 };
-            let code = if status == 501 {
-                "method.unknown"
-            } else {
-                "method.not_allowed"
-            };
-            self.refuse(status, code, EventKind::Refused, None, None, at, reply);
-            if status == 405 {
-                reply.header("allow", endpoint.allow.as_bytes());
-            }
-            return Outcome::Done;
-        };
-        let entry = &self.entries[idx as usize];
-        req.route = Some(&entry.pattern);
-        report.route = Some(RouteId(idx));
-
-        // Authorization: every rule, the groups' first.
-        if let Access::Rules(rules) = &entry.access {
-            for rule in rules {
-                if let Err(d) = self.gate.authorize(who, rule, &req) {
-                    self.deny(d, &req, reply);
-                    return Outcome::Done;
-                }
-            }
+    /// The pool for routes marked `work`, when it has threads.
+    fn pool_of(&self, work: WorkClass) -> Option<&crate::pool::Work> {
+        match work {
+            WorkClass::Cpu => Some(&self.parts.cpu),
+            WorkClass::Io => Some(&self.parts.io),
+            _ => None,
         }
-        if let Some(cp) = &self.shared.checkpoint {
-            match cp.check(env, Stage::Authorized) {
+        .filter(|pool| pool.is_on())
+    }
+
+    /// Sends a cleared request to its route's pool: the handler runs on a
+    /// pool thread and answers through serve-net's deferred reply. Every
+    /// place taken answers 503 at once.
+    #[allow(clippy::too_many_arguments)]
+    fn queue(
+        &self,
+        (idx, caps, claim): (usize, Captures, crate::PoolClaim),
+        (who, ours): (G::Identity, bool),
+        http: &HttpRequest<'_>,
+        at: At<'_>,
+        path: &str,
+        host: &str,
+        reply: &mut HttpReply,
+    ) -> Outcome {
+        use serve_net::engine::Family;
+
+        let entry = &self.parts.entries[idx];
+        let mut cache = Cacheable::No;
+        let Some(pool) = self.pool_of(entry.work) else {
+            return self.answer(
+                idx,
+                caps,
+                (&who, ours),
+                http,
+                at,
+                path,
+                host,
+                reply,
+                &mut cache,
+            );
+        };
+        let Some(place) = pool.place_for(claim.client, claim.wide, claim.account) else {
+            self.refuse(
+                503,
+                "pool.busy",
+                EventKind::Refused,
+                Some(&entry.pattern),
+                None,
+                at,
+                reply,
+            );
+            reply.header("retry-after", "1");
+            if let Some(c) = who.set_cookie().filter(|_| ours) {
+                reply.header("set-cookie", c.as_bytes());
+            }
+            return Outcome::Done;
+        };
+        // An owned copy of the request (head and body), zeroed when dropped.
+        let Some(request) = serve_net::HttpFamily.detach(http) else {
+            drop(place);
+            return self.answer(
+                idx,
+                caps,
+                (&who, ours),
+                http,
+                at,
+                path,
+                host,
+                reply,
+                &mut cache,
+            );
+        };
+        let mut token = reply.defer();
+        if token.is_cancelled() {
+            // A reply that cannot be deferred (a wrapper's own): answered
+            // here, with what the reply held put back.
+            std::mem::swap(reply.parts_mut(), token.reply().parts_mut());
+            drop((token, place));
+            return self.answer(
+                idx,
+                caps,
+                (&who, ours),
+                http,
+                at,
+                path,
+                host,
+                reply,
+                &mut cache,
+            );
+        }
+        let app = App {
+            parts: Arc::clone(&self.parts),
+        };
+        let env = at.env.clone();
+        let path = Zeroed(path.into());
+        let host = Zeroed(host.into());
+        let (tls, json) = (at.tls, at.json);
+        let job = move |mut token: serve_net::ReplyToken, held: crate::pool::Held| {
+            // The client left, the deadline passed or the server stops:
+            // nothing runs, and the place goes back.
+            if token.is_cancelled() {
+                return;
+            }
+            let route = Some(&*app.parts.entries[idx].pattern);
+            let mut outcome = Outcome::Close;
+            let ran = catch_unwind(AssertUnwindSafe(|| {
+                let at = At {
+                    env: &env,
+                    tls,
+                    json,
+                };
+                // A session revoked while the request waited is refused
+                // here, as it would be on the worker.
+                if let Err(refused) = app.check_authorized(at, route, token.reply()) {
+                    if refused == Outcome::Close {
+                        token.reply().close();
+                    }
+                    if let Some(c) = who.set_cookie().filter(|_| ours) {
+                        token.reply().header("set-cookie", c.as_bytes());
+                    }
+                    outcome = Outcome::Done;
+                    return;
+                }
+                request.with(&mut |http| {
+                    let mut cache = Cacheable::No;
+                    outcome = app.answer(
+                        idx,
+                        caps,
+                        (&who, ours),
+                        http,
+                        at,
+                        &path,
+                        &host,
+                        token.reply(),
+                        &mut cache,
+                    );
+                });
+            }));
+            if ran.is_err() {
+                // The handler's own panics get the 500 page inside it; this
+                // one came from around it (the checkpoint, a reader's first
+                // read, a hook). The same page as on the worker, without the
+                // engine.
+                *token.reply().parts_mut() = Default::default();
+                let at = At {
+                    env: &env,
+                    tls,
+                    json,
+                };
+                app.refuse_with(
+                    500,
+                    "pipeline.panic",
+                    EventKind::Panicked,
+                    route,
+                    None,
+                    at,
+                    token.reply(),
+                    false,
+                );
+                outcome = Outcome::Done;
+            }
+            // The place and the thread's share go back before the answer
+            // leaves, so the client's next request finds them free.
+            drop(held);
+            let key = (env.connection().get(), env.seq().get());
+            hand_over(token, outcome, None, &app.parts.streams, key);
+        };
+        // Run here when not one thread could start.
+        pool.run(place, Box::new(Pooled { token, job }));
+        Outcome::Deferred
+    }
+
+    /// The checkpoint at [`Stage::Authorized`]: after the access check,
+    /// before any hook or handler. Asked again on a pool thread, since a
+    /// request may wait there while a session is revoked.
+    fn check_authorized(
+        &self,
+        at: At<'_>,
+        route: Option<&str>,
+        reply: &mut HttpReply,
+    ) -> Result<(), Outcome> {
+        if let Some(cp) = &self.parts.shared.checkpoint {
+            match cp.check(at.env, Stage::Authorized) {
                 Verdict::Pass => {}
                 Verdict::Deny { status } => {
                     // A refusal is an error status, whatever the checkpoint
@@ -2266,31 +2630,165 @@ impl<G: Gate, E: Render> App<G, E> {
                         status,
                         "checkpoint.denied",
                         EventKind::Revoked,
-                        req.route,
+                        route,
                         None,
                         at,
                         reply,
                     );
-                    return Outcome::Done;
+                    return Err(Outcome::Done);
                 }
                 _ => {
                     self.refuse(
                         403,
                         "checkpoint.killed",
                         EventKind::Revoked,
-                        req.route,
+                        route,
                         None,
                         at,
                         reply,
                     );
-                    return Outcome::Close;
+                    return Err(Outcome::Close);
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The handler of entry `idx` for a cleared request whose identity the
+    /// gate made (on a pool thread, or here when the request cannot go to
+    /// one), with the gate's cookie.
+    #[allow(clippy::too_many_arguments)]
+    fn answer(
+        &self,
+        idx: usize,
+        caps: Captures,
+        (who, ours): (&G::Identity, bool),
+        http: &HttpRequest<'_>,
+        at: At<'_>,
+        path: &str,
+        host: &str,
+        reply: &mut HttpReply,
+        cache: &mut Cacheable,
+    ) -> Outcome {
+        let entry = &self.parts.entries[idx];
+        let req = Request {
+            http,
+            env: at.env,
+            path,
+            host,
+            route: Some(&entry.pattern),
+            tls: at.tls,
+            json: at.json,
+        };
+        let mut gate_cookie = if ours { who.set_cookie() } else { None };
+        let outcome = self.run_handler(entry, req, who, caps, &mut gate_cookie, reply, cache);
+        if let Some(c) = gate_cookie {
+            reply.header("set-cookie", c.as_bytes());
+            *cache = Cacheable::No;
+        }
+        outcome
+    }
+
+    /// The handler, with its hooks, on a buffer web-net holds.
+    #[allow(clippy::too_many_arguments)]
+    fn run_handler(
+        &self,
+        entry: &Entry<G, E>,
+        req: Request<'_>,
+        who: &G::Identity,
+        caps: Captures,
+        gate_cookie: &mut Option<&str>,
+        reply: &mut HttpReply,
+        cache: &mut Cacheable,
+    ) -> Outcome {
+        let binding = who.csrf_binding();
+        let mut out = SCRATCH.with(Cell::take).unwrap_or_default();
+        out.reset();
+        let outcome = self.handle(
+            entry,
+            req,
+            who,
+            caps,
+            (gate_cookie, binding),
+            &mut out,
+            reply,
+            cache,
+        );
+        if self.parts.shared.wipe {
+            out.wipe();
+        }
+        if out.body.capacity() <= KEEP_CAPACITY && out.values.capacity() <= KEEP_CAPACITY {
+            SCRATCH.with(|s| s.set(Some(out)));
+        }
+        outcome
+    }
+
+    /// Steps 4 onward: route, method, authorization, the checkpoint, CSRF.
+    /// The entry and its captures when every check passed, or the reply's
+    /// outcome when one refused.
+    #[allow(clippy::too_many_arguments)]
+    fn routed<'r>(
+        &'r self,
+        http: &HttpRequest<'_>,
+        env: &Envelope,
+        at: At<'_>,
+        req: &mut Request<'r>,
+        who: &G::Identity,
+        reply: &mut HttpReply,
+        report: &mut Served,
+    ) -> std::result::Result<(usize, Captures), Outcome> {
+        let method = http.method();
+        let path = req.path;
+        let host_raw = req.host;
+        // Route and method.
+        let Some((ep, caps)) = self.parts.trie.find(path) else {
+            self.refuse(404, "route.none", EventKind::Refused, None, None, at, reply);
+            return Err(Outcome::Done);
+        };
+        let endpoint = &self.parts.endpoints[ep as usize];
+        let Some(idx) = self.entry_for(ep as usize, method) else {
+            // The method answers (405, `OPTIONS`) say the path exists, so
+            // they go only to someone who may use one of its methods: a
+            // route the gate hides reads as missing for every method.
+            if let Err(d) = self.may_use_any(endpoint, who, req) {
+                self.deny(d, req, reply);
+                return Err(Outcome::Done);
+            }
+            if method == Method::Options {
+                reply.status(204).header("allow", endpoint.allow.as_bytes());
+                self.secure(reply, at.tls, |_| false);
+                return Err(Outcome::Done);
+            }
+            let status = if method == Method::Other { 501 } else { 405 };
+            let code = if status == 501 {
+                "method.unknown"
+            } else {
+                "method.not_allowed"
+            };
+            self.refuse(status, code, EventKind::Refused, None, None, at, reply);
+            if status == 405 {
+                reply.header("allow", endpoint.allow.as_bytes());
+            }
+            return Err(Outcome::Done);
+        };
+        let entry = &self.parts.entries[idx as usize];
+        req.route = Some(&entry.pattern);
+        report.route = Some(RouteId(idx));
+
+        // Authorization: every rule, the groups' first.
+        if let Access::Rules(rules) = &entry.access {
+            for rule in rules {
+                if let Err(d) = self.parts.gate.authorize(who, rule, req) {
+                    self.deny(d, req, reply);
+                    return Err(Outcome::Done);
+                }
+            }
+        }
+        self.check_authorized(at, req.route, reply)?;
 
         // CSRF on unsafe methods.
         let binding = who.csrf_binding();
-        match (&self.shared.csrf, entry.csrf) {
+        match (&self.parts.shared.csrf, entry.csrf) {
             (Some(engine), true) => {
                 let scheme = if env.client().scheme() == Scheme::Https {
                     "https://"
@@ -2302,7 +2800,7 @@ impl<G: Gate, E: Render> App<G, E> {
                     Ok(()) => {}
                     Err(code) => {
                         self.refuse(403, code, EventKind::Denied, req.route, None, at, reply);
-                        return Outcome::Done;
+                        return Err(Outcome::Done);
                     }
                 }
             }
@@ -2317,31 +2815,12 @@ impl<G: Gate, E: Render> App<G, E> {
                     at,
                     reply,
                 );
-                return Outcome::Done;
+                return Err(Outcome::Done);
             }
             (_, false) => {}
         }
 
-        // The handler, with its hooks, on a buffer web-net holds.
-        let mut out = SCRATCH.with(Cell::take).unwrap_or_default();
-        out.reset();
-        let outcome = self.handle(
-            entry,
-            req,
-            who,
-            caps,
-            (gate_cookie, binding),
-            &mut out,
-            reply,
-            &mut report.cache,
-        );
-        if self.shared.wipe {
-            out.wipe();
-        }
-        if out.body.capacity() <= KEEP_CAPACITY && out.values.capacity() <= KEEP_CAPACITY {
-            SCRATCH.with(|s| s.set(Some(out)));
-        }
-        outcome
+        Ok((idx as usize, caps))
     }
 
     /// A CORS preflight for a route with a policy: answered before the gate.
@@ -2357,19 +2836,19 @@ impl<G: Gate, E: Render> App<G, E> {
         }
         let origin = http.header("origin")?;
         let wanted = Method::from_bytes(http.header("access-control-request-method")?);
-        let (ep, _) = self.trie.find(path)?;
+        let (ep, _) = self.parts.trie.find(path)?;
         let ep = ep as usize;
         if self.entry_for(ep, Method::Options).is_some() {
             return None;
         }
         let cors = self
             .entry_for(ep, wanted)
-            .and_then(|i| self.entries[i as usize].cors.as_ref())?;
+            .and_then(|i| self.parts.entries[i as usize].cors.as_ref())?;
         // Only the methods whose routes share this policy.
         let mut set = MethodSet::EMPTY;
-        for m in self.endpoints[ep].set.iter() {
+        for m in self.parts.endpoints[ep].set.iter() {
             let shares = self.entry_for(ep, m).is_some_and(|i| {
-                self.entries[i as usize]
+                self.parts.entries[i as usize]
                     .cors
                     .as_ref()
                     .is_some_and(|c| Arc::ptr_eq(c, cors))
@@ -2402,7 +2881,7 @@ impl<G: Gate, E: Render> App<G, E> {
     ) -> Option<Outcome> {
         let method = http.method();
         let get_like = matches!(method, Method::Get | Method::Head);
-        if let Some((_, h)) = self.health.iter().find(|(p, _)| p.as_ref() == path) {
+        if let Some((_, h)) = self.parts.health.iter().find(|(p, _)| p.as_ref() == path) {
             if !get_like {
                 self.not_get(method, at, reply);
                 return Some(Outcome::Done);
@@ -2417,6 +2896,7 @@ impl<G: Gate, E: Render> App<G, E> {
             return Some(Outcome::Done);
         }
         let (assets, rel) = self
+            .parts
             .assets
             .iter()
             .find_map(|a| a.strip(path).map(|rel| (a, rel)))?;
@@ -2438,7 +2918,7 @@ impl<G: Gate, E: Render> App<G, E> {
             );
             return Some(Outcome::Done);
         };
-        match assets::serve(assets, &found, &self.streams, key, http, reply) {
+        match assets::serve(assets, &found, &self.parts.streams, key, http, reply) {
             Ok(outcome) => {
                 self.secure(reply, at.tls, |_| false);
                 Some(outcome)
@@ -2518,7 +2998,7 @@ impl<G: Gate, E: Render> App<G, E> {
                 caps,
                 names: &entry.names,
                 out: &mut *out,
-                shared: &self.shared,
+                shared: &self.parts.shared,
                 template: entry.template,
                 binding,
                 scope: who.csrf_scope(),
@@ -2585,7 +3065,7 @@ impl<G: Gate, E: Render> App<G, E> {
                         out.header("cache-control", v.as_bytes());
                     }
                 }
-                if let Some(c) = self.shared.compression.filter(|_| reading.is_none()) {
+                if let Some(c) = self.parts.shared.compression.filter(|_| reading.is_none()) {
                     compress(c, http.header("accept-encoding"), out);
                 }
                 *cacheable = match entry.cache {
@@ -2678,10 +3158,10 @@ impl<G: Gate, E: Render> App<G, E> {
             json: req.json,
         };
         if d.kind() == DenialKind::SignIn {
-            if let Some(page) = &self.shared.sign_in {
+            if let Some(page) = &self.parts.shared.sign_in {
                 if matches!(req.method(), Method::Get | Method::Head) {
                     let mut loc = String::with_capacity(64);
-                    loc.push_str(&self.shared.base);
+                    loc.push_str(&self.parts.shared.base);
                     loc.push_str(page);
                     loc.push_str(if page.contains('?') {
                         "&next="
@@ -2689,7 +3169,7 @@ impl<G: Gate, E: Render> App<G, E> {
                         "?next="
                     });
                     let mut next = String::new();
-                    next.push_str(&self.shared.base);
+                    next.push_str(&self.parts.shared.base);
                     next.push_str(req.path);
                     if let Some(q) = req.query() {
                         next.push('?');
@@ -2717,7 +3197,7 @@ impl<G: Gate, E: Render> App<G, E> {
             reply,
         );
         if status == 401 {
-            reply.header("www-authenticate", self.shared.challenge.as_bytes());
+            reply.header("www-authenticate", self.parts.shared.challenge.as_bytes());
         }
         if let Some(seconds) = d.retry_seconds().filter(|_| matches!(status, 429 | 503)) {
             reply.header("retry-after", seconds.to_string().as_bytes());
@@ -2745,7 +3225,7 @@ impl<G: Gate, E: Render> App<G, E> {
             source,
         };
         // A sink that panics loses its event, never the visitor's reply.
-        let _ = catch_unwind(AssertUnwindSafe(|| self.shared.events.event(&event)));
+        let _ = catch_unwind(AssertUnwindSafe(|| self.parts.shared.events.event(&event)));
     }
 
     /// The one function every refusal and error goes through: the status,
@@ -2795,16 +3275,16 @@ impl<G: Gate, E: Render> App<G, E> {
             return;
         }
         let mut done = false;
-        if let Some(engine) = self.shared.render.as_ref().filter(|_| engine) {
+        if let Some(engine) = self.parts.shared.render.as_ref().filter(|_| engine) {
             let page = ErrorPage {
                 status,
                 title: error::title(status),
                 message: error::message(status),
                 reference: &reference,
-                base: &self.shared.base,
+                base: &self.parts.shared.base,
             };
             let wrote = catch_unwind(AssertUnwindSafe(|| {
-                let mut out = Output::new(&mut body, self.shared.page_limit);
+                let mut out = Output::new(&mut body, self.parts.shared.page_limit);
                 let wrote = engine.error_page(&page, &mut out);
                 matches!(wrote, Ok(true)) && !out.over()
             }));
@@ -2839,7 +3319,7 @@ impl<G: Gate, E: Render> App<G, E> {
     /// Adds the policy's security headers, except those `has` says the reply
     /// set already.
     fn secure(&self, reply: &mut HttpReply, tls: bool, has: impl Fn(&str) -> bool) {
-        for (name, value) in self.shared.security.fields(tls) {
+        for (name, value) in self.parts.shared.security.fields(tls) {
             if !has(name) {
                 reply.header(name, value.as_bytes());
             }
@@ -2852,27 +3332,27 @@ impl<G: Gate, E: Render> App<G, E> {
     pub(crate) fn claim(&self, authority: Option<&str>, path: &str) -> Option<(u8, usize)> {
         let (full, host_only) = host_parts(authority.unwrap_or(""));
         let listed = |list: &[Box<str>]| host_listed(list, full, host_only);
-        let rank = if self.site.hosts.is_empty() && self.site.any_host {
+        let rank = if self.parts.site.hosts.is_empty() && self.parts.site.any_host {
             0
-        } else if self.site.hosts.is_empty() {
+        } else if self.parts.site.hosts.is_empty() {
             if is_dev_host(host_only) {
                 1
             } else {
                 return None;
             }
-        } else if listed(&self.site.hosts) || listed(&self.site.aliases) {
+        } else if listed(&self.parts.site.hosts) || listed(&self.parts.site.aliases) {
             2
-        } else if self.site.development && is_dev_host(host_only) {
+        } else if self.parts.site.development && is_dev_host(host_only) {
             1
         } else {
             return None;
         };
-        let base = self.shared.base.as_ref();
+        let base = self.parts.shared.base.as_ref();
         // A site with lower-case paths claims `/BLOG/x` too: it redirects it
         // to `/blog/x` itself, instead of another site answering it.
         let head = path.get(..base.len());
         let starts = head.is_some_and(|h| {
-            if self.site.lowercase {
+            if self.parts.site.lowercase {
                 h.eq_ignore_ascii_case(base)
             } else {
                 h == base
@@ -2890,7 +3370,7 @@ impl<G: Gate, E: Render> App<G, E> {
             return false;
         }
         let (_, host) = host_parts(authority.unwrap_or(""));
-        !(self.site.development && is_dev_host(host))
+        !(self.parts.site.development && is_dev_host(host))
     }
 }
 
@@ -2973,11 +3453,67 @@ fn read_part(
     }
 }
 
-/// Hands a part read on a reader thread to serve-net. The record goes back
-/// first, so it is there when serve-net asks for the next part; if nobody
-/// waits for the reply any more, it goes again. A part that could not be
-/// read drops the token, which ends the connection: a body cut short never
-/// looks complete.
+/// A cleared request waiting in a work pool: its reply's token and the
+/// job that answers it.
+struct Pooled<F> {
+    token: serve_net::ReplyToken,
+    job: F,
+}
+
+impl<F> crate::pool::Task for Pooled<F>
+where
+    F: FnOnce(serve_net::ReplyToken, crate::pool::Held) + Send,
+{
+    fn is_gone(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    fn run(self: Box<Self>, held: crate::pool::Held) {
+        let Self { token, job } = *self;
+        job(token, held);
+    }
+}
+
+/// Where a request's identity comes from.
+enum Given<'a, I> {
+    /// The gate authenticates the request.
+    Gate,
+    /// The caller's, lent for the call: the request runs on its thread.
+    Lent(&'a I),
+    /// The caller's, handed over: a marked route takes it to its pool.
+    Owned(I),
+}
+
+/// A copy of part of a request for a pool job (its path or host, which
+/// may carry a token), zeroed when dropped, as serve-net zeroes its copy
+/// of the request.
+struct Zeroed(Box<str>);
+
+impl std::ops::Deref for Zeroed {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for Zeroed {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_boxed_bytes();
+        bytes.iter_mut().for_each(|b| *b = 0);
+        std::hint::black_box(&bytes);
+    }
+}
+
+/// How many times a completion is tried against a full worker queue, a
+/// millisecond apart, before the reply is given up.
+const HAND_OVER_TRIES: u32 = 5_000;
+
+/// Hands a reply, or a part of one, finished on another thread to
+/// serve-net. The record goes back first, so it is there when serve-net
+/// asks for the next part; if nobody waits for the reply any more, it goes
+/// again. A part that could not be read drops the token, which ends the
+/// connection: a body cut short never looks complete.
 fn hand_over(
     mut token: serve_net::ReplyToken,
     outcome: Outcome,
@@ -2985,6 +3521,8 @@ fn hand_over(
     streams: &assets::Streams,
     key: assets::StreamKey,
 ) {
+    #[cfg(test)]
+    crate::pool::note_hand_over();
     let last = match outcome {
         Outcome::More => false,
         Outcome::Done => true,
@@ -2993,6 +3531,9 @@ fn hand_over(
     if let Some(more) = more {
         streams.keep(key, more);
     }
+    // A worker whose queue stays full for this long is stuck: the reply is
+    // given up (the token drops and ends it) rather than held forever.
+    let mut tries = 0u32;
     loop {
         let handed = if last {
             token.complete()
@@ -3002,8 +3543,9 @@ fn hand_over(
         match handed {
             Ok(()) => return,
             // The worker's queue is full: try again shortly.
-            Err(serve_net::CompleteError::Busy(t)) => {
+            Err(serve_net::CompleteError::Busy(t)) if tries < HAND_OVER_TRIES => {
                 token = t;
+                tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             // The deadline passed or the client left.
@@ -3062,9 +3604,9 @@ pub(crate) fn listen<S: HttpService + 'static>(
 impl<G: Gate, E: Render> fmt::Debug for App<G, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("App")
-            .field("site", &self.site)
-            .field("base", &self.shared.base)
-            .field("routes", &self.entries.len())
+            .field("site", &self.parts.site)
+            .field("base", &self.parts.shared.base)
+            .field("routes", &self.parts.entries.len())
             .finish_non_exhaustive()
     }
 }
@@ -3187,7 +3729,9 @@ mod tests {
             .assets(crate::Assets::new("/s", &dir))
             .build()
             .unwrap();
-        app.readers = crate::readers::Readers::always(2);
+        Arc::get_mut(&mut app.parts)
+            .expect("not shared yet")
+            .readers = crate::pool::Readers::always(2);
         let server = app.listen("127.0.0.1:0").unwrap();
         let mut s = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
         s.set_read_timeout(Some(std::time::Duration::from_secs(10)))

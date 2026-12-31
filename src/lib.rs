@@ -99,7 +99,7 @@ mod events;
 mod gate;
 mod headers;
 mod policy;
-mod readers;
+mod pool;
 mod render;
 mod request;
 mod route;
@@ -108,7 +108,8 @@ mod sites;
 mod url;
 
 pub use app::{
-    App, Builder, Classified, DEFAULT_PAGE_LIMIT, DEFAULT_READERS, Hook, RouteId, Routes,
+    App, Builder, Classified, DEFAULT_IO_POOL, DEFAULT_PAGE_LIMIT, DEFAULT_READERS, Hook, RouteId,
+    Routes,
 };
 pub use assets::{Assets, INLINE_LIMIT, mime_for};
 pub use body::{Body, DEFAULT_STREAM_BUFFER};
@@ -116,7 +117,7 @@ pub use cors::Cors;
 pub use cx::Context;
 pub use error::{BuildError, Error, Problem, Result};
 pub use events::{Checkpoint, Event, EventKind, Events, NoEvents, Stage};
-pub use gate::{Denial, DenialKind, Gate, Guest, Identity, NoRule, Open};
+pub use gate::{Denial, DenialKind, Gate, Guest, Identity, NoRule, Open, PoolClaim};
 pub use headers::{DEFAULT_CSP, SecurityHeaders};
 pub use policy::{CachePolicy, Cacheable, Compression, Served};
 pub use render::{
@@ -136,6 +137,9 @@ pub use csrf_sec;
 /// form-net, at the version web-net uses, for [`Context::form`] and its `form!`
 /// macro.
 pub use form_net;
+/// How a route's handlers behave, for [`Route::work`]: `Quick` (the
+/// default), or `Cpu` and `Io`, which run on the app's pools.
+pub use serve_net::WorkClass;
 
 /// Crate version string, populated by Cargo at build time.
 ///
@@ -164,3 +168,6 @@ mod tests {
         assert_eq!(VERSION.split('.').count(), 3, "expected MAJOR.MINOR.PATCH");
     }
 }
+
+#[cfg(test)]
+mod pool_tests;

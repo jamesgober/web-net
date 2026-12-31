@@ -779,7 +779,7 @@ pub(crate) fn file_part(stream: &mut Stream, reply: &mut HttpReply) -> Outcome {
     PART_BUF.with(|buf| {
         let mut buf = buf.borrow_mut();
         let (read, slow) =
-            crate::readers::timed(|| read_into(stream, stream.start + sent, want, &mut buf));
+            crate::pool::timed(|| read_into(stream, stream.start + sent, want, &mut buf));
         stream.slow = slow;
         if read.is_none() {
             return ABORT;
