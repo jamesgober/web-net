@@ -37,7 +37,9 @@ fn serve<G: Gate, E: web_net::Render>(app: App<G, E>, workers: u16) -> serve_net
 fn fetch(addr: SocketAddr, raw: &str) -> (u16, String, Vec<u8>) {
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    write!(s, "{raw}\r\nConnection: close\r\n\r\n").unwrap();
+    s.set_nodelay(true).unwrap();
+    s.write_all(format!("{raw}\r\nConnection: close\r\n\r\n").as_bytes())
+        .unwrap();
     let mut got = Vec::new();
     let _ = s.read_to_end(&mut got);
     let end = got

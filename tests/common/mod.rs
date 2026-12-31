@@ -30,10 +30,13 @@ impl Client {
         if self.conn.is_none() {
             let s = TcpStream::connect(self.addr)?;
             s.set_read_timeout(Some(Duration::from_secs(20)))?;
+            s.set_nodelay(true)?;
             self.conn = Some(s);
         }
         let s = self.conn.as_mut().unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n")?;
+        // One write per request: several small ones wait on delayed ACKs.
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n");
+        s.write_all(raw.as_bytes())?;
         let mut got = Vec::new();
         let mut buf = [0u8; 4096];
         let end = loop {
