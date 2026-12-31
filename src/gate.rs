@@ -156,16 +156,24 @@ pub trait Gate: Send + Sync + 'static {
     ///
     /// The default counts the request by its client address
     /// ([`PoolClaim::of`]): no address holds more than a quarter of a pool's
-    /// places (an IPv6 /48 half). Behind a door with no address to trust (a
-    /// Unix socket, FastCGI, a proxy on this machine that names no client)
-    /// every request counts as no one in particular and no share applies:
-    /// such a program gives its own key here, from the address its front
-    /// hands on ([`PoolClaim::address`]). A gate marks a request it knows (a
-    /// returning browser, say) with [`kept_for`](PoolClaim::kept_for) and
-    /// its account: each pool keeps a quarter more places, on top of its
-    /// own, for those, so a crowd of other requests never locks it out.
-    /// Vouch only for what is rare and proven; a mark anyone can get is no
-    /// mark.
+    /// places, nor runs more than a quarter of its threads while others
+    /// wait (an IPv6 /48 half). Behind a door with no address to trust (a
+    /// Unix socket, FastCGI, any address on this machine) every request
+    /// counts as no one in particular and no share applies: such a program
+    /// gives its own key here, from the address its front hands on
+    /// ([`PoolClaim::address`]).
+    ///
+    /// A gate marks a request it knows (a returning browser, say) with
+    /// [`kept_for`](PoolClaim::kept_for) and its account. Each pool keeps a
+    /// quarter more places, on top of its own, for those, and starts them
+    /// at the next free thread ahead of the rest, except that one other
+    /// request goes after every three of them. From 4 threads up a thread is
+    /// kept for them once the pool has seen one. Vouch only for what is rare
+    /// and proven; a mark anyone can get is no mark.
+    ///
+    /// On the pool thread only the checkpoint is asked again, not
+    /// [`authenticate`](Gate::authenticate) or the rules: a gate that ends
+    /// sessions ends them through its checkpoint too.
     ///
     /// ```
     /// use web_net::{Denial, Gate, Guest, PoolClaim, Request};
@@ -249,12 +257,20 @@ pub trait Gate: Send + Sync + 'static {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolClaim {
-    /// The client: an address (IPv6 by its /64) or the program's key.
-    pub(crate) client: Option<u128>,
+    /// The client: an address (IPv6 by its /64), or the program's key, kept
+    /// apart so a key never counts as the address with the same number.
+    pub(crate) client: Option<(Space, u128)>,
     /// An IPv6 client's /48, which one customer often holds whole.
     pub(crate) wide: Option<u128>,
     /// The account a place is kept for.
     pub(crate) account: Option<u128>,
+}
+
+/// Where a client key comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Space {
+    Address,
+    Key,
 }
 
 impl PoolClaim {
@@ -262,10 +278,12 @@ impl PoolClaim {
     /// (the peer, or the address a trusted proxy named), as
     /// [`address`](Self::address) counts it.
     ///
-    /// With no address it can trust (unknown, a Unix socket, FastCGI, or a
-    /// peer on this machine that is not a trusted proxy) the request counts
-    /// as no one in particular and no share applies, since every client
-    /// would look like one. A program behind such a door gives its own key
+    /// With no address it can trust (unknown, a Unix socket, FastCGI, or an
+    /// address on this machine, such as a proxy here that names no client)
+    /// the request counts as no one in particular and no share applies,
+    /// since every client would look like one. A proxy on another machine
+    /// that serve-net is not told to trust counts as one client too: tell
+    /// serve-net to trust it. A program behind such a door gives its own key
     /// from what its front hands on, in its gate's
     /// [`pool_claim`](Gate::pool_claim): [`address`](Self::address) with
     /// the client address the front reports, or [`key`](Self::key).
@@ -275,14 +293,13 @@ impl PoolClaim {
         let client = req.env.client();
         match (client.ingress(), client.addr()) {
             (IngressKind::Unix | IngressKind::FastCgi, _) | (_, None) => Self::shared(),
-            (IngressKind::Direct | IngressKind::DirectTls, Some(a)) if a.is_loopback() => {
-                Self::shared()
-            }
+            (_, Some(a)) if a.is_loopback() || a.to_canonical().is_loopback() => Self::shared(),
             (_, Some(a)) => Self::address(a),
         }
     }
 
-    /// Counted by a client address. An IPv4 address counts alone. An IPv6
+    /// Counted by a client address. An IPv4 address counts alone, also when
+    /// it comes as an IPv4-mapped or NAT64 (`64:ff9b::/96`) address. An IPv6
     /// address counts by its /64, which one client usually holds whole, and
     /// by its /48, which one customer often holds: a /64 may hold a quarter
     /// of a pool's places, a /48 half.
@@ -291,21 +308,26 @@ impl PoolClaim {
         use std::net::IpAddr;
         match addr {
             IpAddr::V4(a) => Self {
-                client: Some(u128::from(u32::from(a))),
+                client: Some((Space::Address, u128::from(u32::from(a)))),
                 wide: None,
                 account: None,
             },
-            IpAddr::V6(a) => match a.to_ipv4_mapped() {
-                Some(v4) => Self::address(IpAddr::V4(v4)),
-                None => {
-                    let bits = u128::from(a);
-                    Self {
-                        client: Some((bits >> 64) | (1 << 127)),
+            IpAddr::V6(a) => {
+                let bits = u128::from(a);
+                // NAT64's well-known prefix carries an IPv4 address.
+                const NAT64: u128 = 0x0064_ff9b_u128 << 96;
+                match a.to_ipv4_mapped() {
+                    Some(v4) => Self::address(IpAddr::V4(v4)),
+                    None if bits >> 32 == NAT64 >> 32 => {
+                        Self::address(IpAddr::V4(std::net::Ipv4Addr::from(bits as u32)))
+                    }
+                    None => Self {
+                        client: Some((Space::Address, (bits >> 64) | (1 << 127))),
                         wide: Some(bits >> 80),
                         account: None,
-                    }
+                    },
                 }
-            },
+            }
         }
     }
 
@@ -315,7 +337,7 @@ impl PoolClaim {
     #[must_use]
     pub const fn key(key: u128) -> Self {
         Self {
-            client: Some(key),
+            client: Some((Space::Key, key)),
             wide: None,
             account: None,
         }
@@ -673,5 +695,40 @@ mod tests {
             Denial::forbidden("a").retry_after(3).retry_seconds(),
             Some(3)
         );
+    }
+}
+
+#[cfg(test)]
+mod pool_claim_tests {
+    use super::PoolClaim;
+
+    fn at(a: &str) -> PoolClaim {
+        PoolClaim::address(a.parse().unwrap())
+    }
+
+    #[test]
+    fn test_ipv6_counts_by_its_64_and_its_48() {
+        let a = at("2001:db8:1:2::7");
+        assert_eq!(a.client, at("2001:db8:1:2:ffff::1").client, "same /64");
+        assert_ne!(a.client, at("2001:db8:1:3::7").client, "another /64");
+        assert_eq!(a.wide, at("2001:db8:1:3::7").wide, "same /48");
+        assert_ne!(a.wide, at("2001:db8:2:2::7").wide, "another /48");
+        assert!(a.wide.is_some());
+    }
+
+    #[test]
+    fn test_ipv4_counts_alone_however_it_comes() {
+        let v4 = at("192.0.2.33");
+        assert_eq!(v4, at("::ffff:192.0.2.33"), "IPv4-mapped");
+        assert_eq!(v4, at("64:ff9b::192.0.2.33"), "NAT64");
+        assert_eq!(v4.wide, None);
+        assert_ne!(v4.client, at("192.0.2.34").client);
+    }
+
+    #[test]
+    fn test_a_key_never_counts_as_an_address() {
+        let n = u128::from(u32::from(std::net::Ipv4Addr::new(192, 0, 2, 33)));
+        assert_ne!(PoolClaim::key(n).client, at("192.0.2.33").client);
+        assert_eq!(PoolClaim::shared().client, None);
     }
 }

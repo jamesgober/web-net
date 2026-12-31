@@ -25,37 +25,50 @@ Slow handlers no longer hold up other requests.
   no other request on its worker. The gate, the route's rules, the
   checkpoint and the CSRF check still run on the worker first, so a refused
   request never takes a place in a pool. The checkpoint is asked again on
-  the pool thread, since a session can be revoked while a request waits.
+  the pool thread, since a session can be revoked while a request waits;
+  the gate's `authenticate` and rules are not, so a gate that ends sessions
+  ends them through its checkpoint too.
 - `Builder::pool(class, threads, queue)` sets the pool for `Cpu` or `Io`.
   `Cpu` defaults to a thread for every two cores (at least one), so slow
   handlers never take every core from the request threads, with twice as
   many waiting places; `Io` to `DEFAULT_IO_POOL` (16 threads, 64 places).
   The two pools never share threads, and threads start with the first
   request that needs them. `0` threads keeps that class on the worker.
-- Pools are fair. No client holds more than a quarter of a pool's places,
-  counted by the client address serve-net trusts. An IPv6 address counts
-  by its /64, and its /48 may hold half. With no address to trust (a Unix
-  socket, FastCGI, a proxy on this machine that names no client) no share
-  applies; a program behind such a door gives its own key through
-  `Gate::pool_claim`, from the address its front hands on.
+- Pools are fair, in places and in threads. No client holds more than a
+  quarter of a pool's places, counted by the client address serve-net
+  trusts. While others wait, a client runs at most a quarter of the
+  threads; past that it may use more only while a quarter of the threads
+  open to everyone stays free. With the default 16 `Io` threads one address
+  alone runs at most 12, and a request from anyone else starts at once. An
+  IPv6 address counts by its /64, and its /48 may hold half; IPv4-mapped
+  and NAT64 addresses count as IPv4. With no address to trust (a Unix
+  socket, FastCGI, any address on this machine) no share applies; a program
+  behind such a door gives its own key through `Gate::pool_claim`, from the
+  address its front hands on.
 - `Gate::pool_claim` and `PoolClaim` (`of`, `address`, `key`, `shared`,
   `kept_for`): a gate can count clients its own way and vouch for a request
   it knows (a returning browser, say) with its account. A quarter more
   places, on top of the pool's own, wait only for vouched requests: one
   per account at a time, and at most a quarter of them per client (a /48
-  half), so many accounts from one place cannot take them all. A crowd
-  never locks such a browser out. The default counts by address and
-  vouches for no one; existing gates need no change.
+  half), so many accounts from one place cannot take them all. A vouched
+  request starts at the next free thread, ahead of every other request
+  except one after every three vouched starts, so others still get in. From
+  4 threads up one thread is kept for vouched requests once the pool has
+  seen one. The default counts by address and vouches for no one; existing
+  gates need no change.
 - A full pool answers 503 with `Retry-After: 1` at once, with the event
-  code `pool.busy`.
+  code `pool.busy`. Requests nobody waits for any more (the reply deadline
+  passed, the client left and it was noticed) give their places back within
+  10 ms, without a free thread or a new request.
 - `Gate::pool_needs(class)`: the fewest threads a pool needs for the
   gate's own work (checks that wait inside a cap of their own). `build`
   refuses an app whose routes use a smaller pool, so the mistake shows at
   the start rather than under load. The default needs nothing.
 - `web_net::WorkClass`, re-exported from serve-net, so marking a route
   needs no direct serve-net dependency.
-- `App::respond_owned`: as `respond` with an identity the wrapper made,
-  handed over so that a marked route can take it to its pool.
+- `App::respond_owned` and `Sites::respond_owned`: as `respond` with an
+  identity the wrapper made, handed over so that a marked route can take it
+  to its pool.
 
 ### Changed
 
@@ -69,6 +82,16 @@ Slow handlers no longer hold up other requests.
   be noticed before the reply's deadline, so its handler may still run;
   its answer is dropped and its place comes back.
 - A reply made on a pool is reported as not keepable by a cache in front.
+- A checkpoint is asked twice for a marked request: on the worker and on
+  the pool thread.
+- Small machines get small `Cpu` pools: on 4 cores, 2 threads and 6
+  places, so one address holds 2 places at a time and a page that loads
+  three marked images at once gets a 503 for the third. Raise it with
+  `Builder::pool`.
+- A handler that asks its own app for a page on a route of the same pool
+  waits for a free thread of it. With every thread taken that way, the
+  inner request gets 503 at the reply deadline. Call the inner code
+  directly instead.
 - A wrapper calling `App::respond` with an identity it lends keeps every
   route on its own thread, as before. One calling `respond(.., None, ..)`
   or `respond_owned` gets `Outcome::Deferred` for a marked route and must

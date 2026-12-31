@@ -730,15 +730,19 @@ fn test_one_client_holds_at_most_its_share() {
             get_from(addr, "/slow", "198.51.100.7", "")
         }));
     }
-    for _ in 0..2 {
-        started.recv_timeout(Duration::from_secs(10)).unwrap();
-    }
-    // Its share is 2 of 8: the third request from the same client is
-    // refused at once, while another client still gets a place.
+    // Of 2 threads a client runs 1 while the other stays free: the second
+    // request waits.
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(started.try_recv().is_err(), "one client runs one at a time");
+    // Its share of places is 2 of 8: the third request from the same client
+    // is refused at once, while another client gets a place and the free
+    // thread.
     assert_eq!(get_from(addr, "/slow", "198.51.100.7", ""), 503);
     waiting.push(std::thread::spawn(move || {
         get_from(addr, "/slow", "198.51.100.8", "")
     }));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
     // The same /64 counts as one client.
     let v6: Vec<_> = (1..=2)
         .map(|i| {
@@ -913,7 +917,7 @@ fn test_a_thousand_vouched_accounts_from_one_address_leave_a_kept_place() {
             taken.push(std::thread::spawn(move || {
                 get_from(addr, "/slow", "198.51.100.66", &extra)
             }));
-            if taken.len() <= 2 {
+            if taken.len() == 1 {
                 started.recv_timeout(Duration::from_secs(10)).unwrap();
             } else {
                 std::thread::sleep(Duration::from_millis(100));
@@ -928,10 +932,12 @@ fn test_a_thousand_vouched_accounts_from_one_address_leave_a_kept_place() {
         }
     }
     assert_eq!(refused, 997);
-    // An honest known browser from elsewhere gets the other kept place.
+    // The address runs one job of two threads; the others wait. An honest
+    // known browser from elsewhere gets the other kept place and starts at
+    // once.
     let honest =
         std::thread::spawn(move || get_from(addr, "/slow", "192.0.2.44", "\r\nX-Known: 5000"));
-    std::thread::sleep(Duration::from_millis(200));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
     for _ in 0..4 {
         let _ = go.send(());
     }
@@ -994,4 +1000,207 @@ fn test_a_pool_smaller_than_the_gate_needs_is_refused_at_the_start() {
     // No route uses the Io pool: nothing to refuse.
     let quick = get("/q", |cx| cx.text(200, "q"));
     assert!(App::with_gate(Capped).route(quick).build().is_ok());
+}
+
+/// Signed in, bound to a session for CSRF, with a cookie of its own.
+struct Signed;
+
+impl Identity for Signed {
+    fn is_guest(&self) -> bool {
+        false
+    }
+    fn csrf_binding(&self) -> Option<&[u8]> {
+        Some(b"session-1")
+    }
+    fn set_cookie(&self) -> Option<&str> {
+        Some("visit=1; Path=/; HttpOnly")
+    }
+}
+
+struct SignedGate;
+
+impl Gate for SignedGate {
+    type Identity = Signed;
+    type Rule = ();
+    fn authenticate(&self, _: &Request<'_>) -> Result<Signed, Denial> {
+        Ok(Signed)
+    }
+    fn authorize(&self, _: &Signed, _: &(), _: &Request<'_>) -> Result<(), Denial> {
+        Ok(())
+    }
+}
+
+#[test]
+fn test_a_marked_route_keeps_its_csrf_check() {
+    let runs = Arc::new(AtomicUsize::new(0));
+    let ran = Arc::clone(&runs);
+    let app = App::with_gate(SignedGate)
+        .csrf(*b"pool test csrf key, 32 bytes!!!!")
+        .pool(WorkClass::Cpu, 1, 4)
+        .route(
+            web_net::post("/transfer", move |cx| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                cx.text(200, "MOVED")
+            })
+            .public()
+            .work(WorkClass::Cpu),
+        )
+        .build()
+        .unwrap();
+    for extra in [
+        "Origin: https://evil.example\r\nSec-Fetch-Site: cross-site\r\n",
+        "X-CSRF-Token: forged\r\n",
+        "",
+    ] {
+        let r = respond(
+            &app,
+            format!(
+                "POST /transfer HTTP/1.1\r\nHost: localhost\r\n{extra}Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 8\r\n\r\namount=1"
+            )
+            .as_bytes(),
+        );
+        assert_eq!(r.status, 403, "{extra}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the handler never ran");
+}
+
+#[test]
+fn test_a_full_pool_still_writes_the_gate_cookie_once() {
+    let (h, started, go) = hold();
+    let held = h.clone();
+    let app = App::with_gate(SignedGate)
+        .pool(WorkClass::Cpu, 1, 0)
+        .route(
+            get("/slow", move |cx| {
+                held.wait();
+                cx.text(200, "done")
+            })
+            .public()
+            .work(WorkClass::Cpu),
+        )
+        .build()
+        .unwrap();
+    let server = serve(app, 1);
+    let addr = server.local_addr().unwrap();
+    let first = std::thread::spawn(move || get_on(addr, "/slow"));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (status, head, _) = get_on(addr, "/slow");
+    assert_eq!(status, 503);
+    assert_eq!(head.matches("set-cookie: visit=1").count(), 1, "{head}");
+    assert!(head.contains("retry-after: 1"), "{head}");
+    go.send(()).unwrap();
+    assert_eq!(first.join().unwrap().0, 200);
+    server.drain(Duration::from_secs(5));
+}
+
+/// Kills every request once set.
+#[derive(Default)]
+struct Killer(std::sync::atomic::AtomicBool);
+
+impl web_net::Checkpoint for Killer {
+    fn check(&self, _: &serve_net::Envelope, _: web_net::Stage) -> serve_net::Verdict {
+        if self.0.load(Ordering::SeqCst) {
+            serve_net::Verdict::Kill
+        } else {
+            serve_net::Verdict::Pass
+        }
+    }
+}
+
+#[test]
+fn test_a_kill_while_waiting_answers_as_on_the_worker() {
+    let (h, started, go) = hold();
+    let held = h.clone();
+    let killer = Arc::new(Killer::default());
+    let app = App::with_gate(SignedGate)
+        .checkpoint(Arc::clone(&killer))
+        .pool(WorkClass::Cpu, 1, 4)
+        .route(
+            get("/slow", move |cx| {
+                held.wait();
+                cx.text(200, "done")
+            })
+            .public()
+            .work(WorkClass::Cpu),
+        )
+        .build()
+        .unwrap();
+    let server = serve(app, 1);
+    let addr = server.local_addr().unwrap();
+    let first = std::thread::spawn(move || get_on(addr, "/slow"));
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+    // A keep-alive request waits for the busy thread, then is killed.
+    let waiting = std::thread::spawn(move || {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut got = Vec::new();
+        let _ = s.read_to_end(&mut got);
+        (
+            String::from_utf8_lossy(&got).to_ascii_lowercase(),
+            Instant::now(),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    killer.0.store(true, Ordering::SeqCst);
+    let released = Instant::now();
+    go.send(()).unwrap();
+    let _ = first.join().unwrap();
+    let (answer, ended) = waiting.join().unwrap();
+    assert!(
+        ended.duration_since(released) < Duration::from_secs(5),
+        "the server closed the connection"
+    );
+    // The same as on the worker: 403, the gate's cookie once, and the
+    // connection ends (read_to_end returned without a close request).
+    assert!(answer.starts_with("http/1.1 403"), "{answer}");
+    assert_eq!(answer.matches("set-cookie: visit=1").count(), 1, "{answer}");
+    assert_eq!(h.runs.load(Ordering::SeqCst), 1, "its handler never ran");
+    server.drain(Duration::from_secs(5));
+}
+
+/// Keeps what `respond` reported.
+struct Reporting(App, Arc<Mutex<Option<web_net::Cacheable>>>);
+
+impl serve_net::HttpService for Reporting {
+    fn call(
+        &self,
+        req: &serve_net::HttpRequest<'_>,
+        env: &serve_net::Envelope,
+        reply: &mut serve_net::HttpReply,
+    ) -> serve_net::Outcome {
+        let served = self.0.respond(req, env, None, reply);
+        *self.1.lock().unwrap() = Some(served.cache);
+        served.outcome
+    }
+
+    fn done(&self, env: &serve_net::Envelope, finished: &serve_net::Finished) {
+        serve_net::HttpService::done(&self.0, env, finished);
+    }
+}
+
+#[test]
+fn test_a_reply_made_on_a_pool_is_never_reported_keepable() {
+    let report = Arc::new(Mutex::new(None));
+    let route = |path: &'static str| {
+        get(path, |cx| cx.text(200, "page")).cache(web_net::CachePolicy::Guests { max_age: 60 })
+    };
+    let app = App::builder()
+        .pool(WorkClass::Io, 1, 4)
+        .route(route("/here"))
+        .route(route("/pooled").work(WorkClass::Io))
+        .build()
+        .unwrap();
+    let front = Reporting(app, Arc::clone(&report));
+    let r = respond(&front, b"GET /here HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        *report.lock().unwrap(),
+        Some(web_net::Cacheable::Guests { max_age: 60 }),
+        "the same route on the worker is keepable"
+    );
+    let r = respond(&front, b"GET /pooled HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert_eq!((r.status, r.text()), (200, "page"));
+    assert_eq!(*report.lock().unwrap(), Some(web_net::Cacheable::No));
 }

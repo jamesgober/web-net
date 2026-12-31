@@ -51,7 +51,7 @@
 - **One gate trait** - `authenticate` and `authorize`; every route declares `.public()` or `.allow(rule)`, and a group's rule holds for every route in it.
 - **Writers that end a handler** - `cx.html`, `cx.text`, `cx.bytes`, `cx.redirect`, and `cx.render` return `Result`, so `?` gives the right error page.
 - **Hooks instead of middleware** - before the handler, after it, and before rendering, for the routes they select.
-- **Slow handlers off the event loop** - a route marked `.work(WorkClass::Cpu)` or `.work(WorkClass::Io)` runs on a bounded, fair pool after the gate has decided; no client takes more than its share, and a full pool answers 503 at once.
+- **Slow handlers off the event loop** - a route marked `.work(WorkClass::Cpu)` or `.work(WorkClass::Io)` runs on a bounded pool after the gate has decided; no client holds more than a quarter of its places or, while others wait, of its threads, and a full pool answers 503 at once.
 
 ### **Built in**
 - **Forms and uploads** through form-net, **CSRF** through csrf-sec on every unsafe method, **cookies** through cookie-net.

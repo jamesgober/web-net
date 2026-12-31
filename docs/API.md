@@ -646,7 +646,7 @@ assert_eq!(r.text(), "report");
 | `Gate::pool_claim(who, req) -> PoolClaim` | who the request counts as, and whether a place is kept for it; the default is `PoolClaim::of(req)` |
 | `PoolClaim::of(req)`, `PoolClaim::address(ip)`, `PoolClaim::key(u128)`, `PoolClaim::shared()` | counted by the trusted client address, by an address the program hands in, by its own key, or by no one |
 | `.kept_for(account)`, `.is_kept()` | vouched for, with a place kept for that account |
-| `App::respond_owned(req, env, who, reply)` | as `respond`, with the wrapper's identity handed over so a marked route can use its pool |
+| `App::respond_owned(req, env, who, reply)`, `Sites::respond_owned` | as `respond`, with the wrapper's identity handed over so a marked route can use its pool |
 | `Gate::pool_needs(class) -> usize` | the fewest threads the gate's own work needs in that pool; `build` refuses a smaller pool that a route uses (default `0`) |
 
 - **Which class**: `Cpu` for work that computes without bound (rendering a
@@ -655,28 +655,57 @@ assert_eq!(r.text(), "report");
   own that may make it wait, since a waiting thread costs little.
 - **Before the queue**: the gate, the route's rules, the checkpoint and the
   CSRF check run on the worker, so a refused request never takes a place.
-  The checkpoint is asked again on the pool thread before the hooks.
-- **Fair shares**: no client holds more than a quarter of a pool's places
+  The checkpoint is asked again on the pool thread before the hooks, so a
+  checkpoint sees a marked request twice. The gate's `authenticate` and
+  rules are not asked again: a gate that ends sessions ends them through
+  its checkpoint too, or a request that was waiting still runs.
+- **Fair places**: no client holds more than a quarter of a pool's places
   (threads and queue together). The default counts by the client address
   serve-net trusts. An IPv6 address counts by its /64, which one client
   usually holds, and by its /48, which one customer often holds and which
-  may hold half.
+  may hold half. IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses count as
+  IPv4. A key from `PoolClaim::key` never counts as an address.
+- **Fair threads**: while others wait, a client runs at most a quarter of
+  the threads (a /48 half). Past that share it may use more only while a
+  quarter of the threads open to everyone stays free afterwards, so a
+  request from someone else always finds a thread. With the default 16
+  `Io` threads one address alone runs at most 12 (11 once a thread is kept
+  for vouched requests). With 2 threads it runs one at a time. With 1
+  thread nothing runs side by side, so fairness is only about who goes
+  next.
 - **Behind a door with no address**: on a Unix socket, behind FastCGI, or
-  behind a proxy on this machine that names no client, every request
-  looks alike, so no share applies. A program there must give its own key
-  in its gate's `pool_claim`, from the address its front hands on:
-  `PoolClaim::address(ip)`, or `PoolClaim::key(..)`.
-- **Kept places**: a quarter more places, on top of the pool's own, wait
-  only for requests the gate vouches for (`PoolClaim::kept_for(account)`),
-  so a crowd never locks out a browser the gate knows. An account holds at
-  most one at a time, and a client at most a quarter of them (a /48 half),
-  so a thousand accounts from one place hold no more than one place would.
-  Past that, a vouched request counts like any other. A gate that vouches
-  for no one leaves no place unused. Vouch only for what is rare and
-  proven.
+  from any address on this machine (a proxy here that names no client),
+  every request looks alike, so no share applies and the pool takes
+  requests in turn, vouched ones first. A program there must give its own
+  key in its gate's `pool_claim`, from the address its front hands on:
+  `PoolClaim::address(ip)`, or `PoolClaim::key(..)`. A proxy on another
+  machine that serve-net is not told to trust counts as one client: tell
+  serve-net to trust it.
+- **Vouched requests**: a quarter more places, on top of the pool's own,
+  wait only for requests the gate vouches for
+  (`PoolClaim::kept_for(account)`). An account holds at most one at a time,
+  and a client at most a quarter of them (a /48 half), so a thousand
+  accounts from one place hold no more than one place would; they also
+  count against that client's share of the threads. Past its kept places a
+  vouched request counts like any other. A vouched request starts at the
+  next free thread, ahead of every request that is not vouched, except
+  that after three vouched starts in a row one other request goes first,
+  if one waits. So with one thread it waits for the running handler, the
+  vouched requests ahead of it, and one other request for every three of
+  them, plus one. From 4 threads up one thread takes only vouched requests
+  once the pool has seen one; the very first may wait for one handler. A
+  gate that vouches for no one leaves no place or thread unused. Vouch
+  only for what is rare and proven.
 - **A full pool**: no place left for the request answers 503 with
   `Retry-After: 1` at once, reported with the code `pool.busy`. The
-  browser shows the app's 503 page.
+  browser shows the app's 503 page. On a machine with 4 cores the default
+  `Cpu` pool has 2 threads and 6 places, so one address (an office behind
+  one address too) holds 2 at a time: size the pool for pages that load
+  several marked resources at once.
+- **Sizes**: a pool takes up to 65,536 places, but serve-net parks at most
+  4,096 deferred requests per worker by default and answers 503 past that.
+  Each waiting request holds a copy of its body (up to serve-net's body
+  limit, 1 MiB by default).
 - **On the pool thread**: the hooks and the handler run as on the worker,
   with the request's head and body copied (and zeroed when dropped).
   Errors, cookies, the gate's cookie, templates and streamed replies work
@@ -686,8 +715,15 @@ assert_eq!(r.text(), "report");
 - **Nobody waiting**: a job whose reply deadline passed or whose server is
   stopping does not run. A client that leaves while its request waits may
   not be noticed before the reply's deadline, so its handler may still
-  run; its answer is dropped and its place comes back. A stop waits for running handlers until the drain
-  time. A running handler keeps what the app holds alive until it ends.
+  run; its answer is dropped and its place comes back. Requests nobody
+  waits for any more give their places back within 10 ms, without a free
+  thread or a new request. A stop waits for running handlers until the
+  drain time. A running handler keeps what the app holds alive until it
+  ends.
+- **Calling your own app**: a handler that asks its own app for a page on
+  a route of the same pool waits for a free thread of it. With every
+  thread taken that way, the inner request gets 503 at the reply deadline.
+  Call the inner code directly instead.
 - **Caching**: a reply made on a pool is reported as not keepable
   (`Cacheable::No`), since the report leaves before the reply is made.
 - **Behind a wrapper**: `respond` with an identity the wrapper lends runs

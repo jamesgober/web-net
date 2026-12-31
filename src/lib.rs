@@ -168,3 +168,6 @@ mod tests {
         assert_eq!(VERSION.split('.').count(), 3, "expected MAJOR.MINOR.PATCH");
     }
 }
+
+#[cfg(test)]
+mod pool_tests;

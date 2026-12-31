@@ -388,7 +388,7 @@ struct Endpoint {
 pub struct App<G: Gate = Open, E: Render = NoRender> {
     /// Shared with the jobs of the work pools, which run after `call`
     /// returned.
-    parts: Arc<AppParts<G, E>>,
+    pub(crate) parts: Arc<AppParts<G, E>>,
 }
 
 /// What an [`App`] holds.
@@ -402,11 +402,11 @@ pub(crate) struct AppParts<G: Gate, E: Render> {
     allow_all: Box<str>,
     assets: Vec<Assets>,
     health: Vec<(Box<str>, Health)>,
-    streams: Arc<assets::Streams>,
+    pub(crate) streams: Arc<assets::Streams>,
     readers: crate::pool::Readers,
     /// The pools of routes marked `WorkClass::Cpu` and `WorkClass::Io`.
-    cpu: crate::pool::Pool,
-    io: crate::pool::Pool,
+    pub(crate) cpu: crate::pool::Work,
+    pub(crate) io: crate::pool::Work,
 }
 
 impl App<Open> {
@@ -1168,9 +1168,18 @@ impl<G: Gate, E: Render> Builder<G, E> {
     ///
     /// Every pool is fair. No client holds more than a quarter of its places
     /// (threads and queue together), counted by the client address or by the
-    /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). A
-    /// quarter more places, on top, wait only for requests the gate vouches
-    /// for, so a crowd of other requests never locks out a browser it knows.
+    /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). While
+    /// others wait, a client runs at most a quarter of the threads, and more
+    /// only while a quarter of the threads open to everyone stays free: of
+    /// 16 threads one address alone runs at most 12. A quarter more places,
+    /// on top, wait only for requests the gate vouches for; those start at
+    /// the next free thread ahead of the rest, except that one other request
+    /// goes after every three of them, and from 4 threads up a thread is
+    /// kept for them.
+    ///
+    /// Sizes: serve-net parks at most 4,096 deferred requests per worker by
+    /// default and answers 503 past that, and each waiting request holds a
+    /// copy of its body.
     ///
     /// Defaults: `Cpu` has a thread for every two cores (at least one), so
     /// slow handlers never take every core from the request threads, and
@@ -1596,8 +1605,8 @@ impl<G: Gate, E: Render> Builder<G, E> {
                 health,
                 streams: Arc::default(),
                 readers: crate::pool::Readers::new(self.readers),
-                cpu: crate::pool::Pool::fair("web-net-cpu", cpu_threads, cpu_threads + cpu_queue),
-                io: crate::pool::Pool::fair("web-net-io", io_threads, io_threads + io_queue),
+                cpu: crate::pool::Work::new("web-net-cpu", cpu_threads, cpu_threads + cpu_queue),
+                io: crate::pool::Work::new("web-net-io", io_threads, io_threads + io_queue),
             }),
         })
     }
@@ -2418,7 +2427,7 @@ impl<G: Gate, E: Render> App<G, E> {
     }
 
     /// The pool for routes marked `work`, when it has threads.
-    fn pool_of(&self, work: WorkClass) -> Option<&crate::pool::Pool> {
+    fn pool_of(&self, work: WorkClass) -> Option<&crate::pool::Work> {
         match work {
             WorkClass::Cpu => Some(&self.parts.cpu),
             WorkClass::Io => Some(&self.parts.io),
@@ -2514,40 +2523,33 @@ impl<G: Gate, E: Render> App<G, E> {
         let path = Zeroed(path.into());
         let host = Zeroed(host.into());
         let (tls, json) = (at.tls, at.json);
-        let job: crate::pool::Job = Box::new(move || {
-            let _place = place;
+        let job = move |mut token: serve_net::ReplyToken, held: crate::pool::Held| {
             // The client left, the deadline passed or the server stops:
             // nothing runs, and the place goes back.
             if token.is_cancelled() {
                 return;
             }
-            // A session revoked while the request waited is refused here.
             let route = Some(&*app.parts.entries[idx].pattern);
-            let at = At {
-                env: &env,
-                tls,
-                json,
-            };
-            if let Err(outcome) = app.check_authorized(at, route, token.reply()) {
-                // The refusal is written; a kill also ends the connection.
-                let key = (env.connection().get(), env.seq().get());
-                if outcome == Outcome::Close {
-                    token.reply().header("connection", "close");
-                }
-                if let Some(c) = who.set_cookie().filter(|_| ours) {
-                    token.reply().header("set-cookie", c.as_bytes());
-                }
-                hand_over(token, Outcome::Done, None, &app.parts.streams, key);
-                return;
-            }
             let mut outcome = Outcome::Close;
             let ran = catch_unwind(AssertUnwindSafe(|| {
+                let at = At {
+                    env: &env,
+                    tls,
+                    json,
+                };
+                // A session revoked while the request waited is refused
+                // here, as it would be on the worker.
+                if let Err(refused) = app.check_authorized(at, route, token.reply()) {
+                    if refused == Outcome::Close {
+                        token.reply().close();
+                    }
+                    if let Some(c) = who.set_cookie().filter(|_| ours) {
+                        token.reply().header("set-cookie", c.as_bytes());
+                    }
+                    outcome = Outcome::Done;
+                    return;
+                }
                 request.with(&mut |http| {
-                    let at = At {
-                        env: &env,
-                        tls,
-                        json,
-                    };
                     let mut cache = Cacheable::No;
                     outcome = app.answer(
                         idx,
@@ -2564,15 +2566,15 @@ impl<G: Gate, E: Render> App<G, E> {
             }));
             if ran.is_err() {
                 // The handler's own panics get the 500 page inside it; this
-                // one came after (a reader's first read, a hook). The same
-                // page as on the worker, without the engine.
+                // one came from around it (the checkpoint, a reader's first
+                // read, a hook). The same page as on the worker, without the
+                // engine.
                 *token.reply().parts_mut() = Default::default();
                 let at = At {
                     env: &env,
                     tls,
                     json,
                 };
-                let route = Some(&*app.parts.entries[idx].pattern);
                 app.refuse_with(
                     500,
                     "pipeline.panic",
@@ -2585,13 +2587,14 @@ impl<G: Gate, E: Render> App<G, E> {
                 );
                 outcome = Outcome::Done;
             }
+            // The place and the thread's share go back before the answer
+            // leaves, so the client's next request finds them free.
+            drop(held);
             let key = (env.connection().get(), env.seq().get());
             hand_over(token, outcome, None, &app.parts.streams, key);
-        });
-        if let Err(job) = pool.run(job) {
-            // Not one thread could start: run it here.
-            job();
-        }
+        };
+        // Run here when not one thread could start.
+        pool.run(place, Box::new(Pooled { token, job }));
         Outcome::Deferred
     }
 
@@ -3442,11 +3445,27 @@ fn read_part(
     }
 }
 
-/// Hands a part read on a reader thread to serve-net. The record goes back
-/// first, so it is there when serve-net asks for the next part; if nobody
-/// waits for the reply any more, it goes again. A part that could not be
-/// read drops the token, which ends the connection: a body cut short never
-/// looks complete.
+/// A cleared request waiting in a work pool: its reply's token and the
+/// job that answers it.
+struct Pooled<F> {
+    token: serve_net::ReplyToken,
+    job: F,
+}
+
+impl<F> crate::pool::Task for Pooled<F>
+where
+    F: FnOnce(serve_net::ReplyToken, crate::pool::Held) + Send,
+{
+    fn is_gone(&self) -> bool {
+        self.token.is_cancelled()
+    }
+
+    fn run(self: Box<Self>, held: crate::pool::Held) {
+        let Self { token, job } = *self;
+        job(token, held);
+    }
+}
+
 /// Where a request's identity comes from.
 enum Given<'a, I> {
     /// The gate authenticates the request.
@@ -3482,6 +3501,11 @@ impl Drop for Zeroed {
 /// millisecond apart, before the reply is given up.
 const HAND_OVER_TRIES: u32 = 5_000;
 
+/// Hands a reply, or a part of one, finished on another thread to
+/// serve-net. The record goes back first, so it is there when serve-net
+/// asks for the next part; if nobody waits for the reply any more, it goes
+/// again. A part that could not be read drops the token, which ends the
+/// connection: a body cut short never looks complete.
 fn hand_over(
     mut token: serve_net::ReplyToken,
     outcome: Outcome,
