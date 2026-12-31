@@ -56,7 +56,7 @@ uploads = ["form-net/fs"]
 [dependencies]
 # First-party crates at published versions only (dev/DIRECTIVES.md section 2).
 # serve-net: the server web-net runs in; HttpService, HttpRequest, HttpReply.
-serve-net = { version = "0.12.6", default-features = false, features = ["http1"] }
+serve-net = { version = "0.12.8", default-features = false, features = ["http1"] }
 # cookie-net: reading the Cookie field for gates (duplicates refused).
 cookie-net = { version = "0.8", default-features = false, features = ["std"] }
 # parse-net: entity tags, HTTP dates, ranges, and content negotiation.
@@ -77,7 +77,7 @@ proptest = { version = "1", default-features = false, features = ["std"] }
 # The example site renders with Luminess (first party, zero dependencies).
 luminess = "0.9.3"
 # HTTP/2 tests: serve-net's prefaced cleartext HTTP/2 and h2-net's client.
-serve-net = { version = "0.12.6", default-features = false, features = ["http1", "h2"] }
+serve-net = { version = "0.12.8", default-features = false, features = ["http1", "h2"] }
 h2-net = "0.3"
 
 [[example]]

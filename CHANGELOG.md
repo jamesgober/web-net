@@ -114,7 +114,7 @@ Slow handlers no longer hold up other requests.
   running handlers until the drain time.
 - A part handed back to serve-net is given up after 5 seconds of a full
   completion queue, instead of being retried without end.
-- Needs serve-net 0.12.6 or later.
+- Needs serve-net 0.12.8 or later.
 
 ---
 

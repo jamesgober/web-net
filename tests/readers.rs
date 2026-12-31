@@ -337,3 +337,79 @@ fn test_too_many_readers_is_a_build_problem() {
     let err = App::builder().readers(257).build().unwrap_err();
     assert!(err.to_string().contains("readers"), "{err}");
 }
+
+/// A reader whose first read takes over a millisecond, so the next part is
+/// read on a reader thread, and whose later reads are instant.
+struct FirstSlow {
+    left: usize,
+    first: bool,
+}
+
+impl Read for FirstSlow {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if std::mem::take(&mut self.first) {
+            let t = std::time::Instant::now();
+            while t.elapsed() < Duration::from_micros(1200) {
+                std::hint::spin_loop();
+            }
+        }
+        let n = buf.len().min(self.left);
+        buf[..n].fill(b'x');
+        self.left -= n;
+        Ok(n)
+    }
+}
+
+/// Ten thousand downloads sent at once on one connection, each with its
+/// later part read on a reader thread, are all answered in turn.
+#[test]
+fn test_ten_thousand_pipelined_downloads_with_parts_on_readers() {
+    const BUF: usize = 1 << 10;
+    const N: usize = 10_000;
+    let app = App::builder()
+        .readers(4)
+        .stream_buffer(BUF)
+        .route(get("/dl", |cx| {
+            let r = FirstSlow {
+                left: BUF + 1,
+                first: true,
+            };
+            cx.stream(
+                200,
+                "application/octet-stream",
+                Body::from_reader(r, Some(BUF as u64 + 1)),
+            )
+        }))
+        .build()
+        .unwrap();
+    let server = serve_net::Server::builder()
+        .listener(serve_net::ListenerSpec::tcp("edge", "127.0.0.1:0"))
+        .keep_alive(serve_net::KeepAlive::new().max_requests(20_000))
+        .serve(app)
+        .unwrap();
+    let mut s = connect(server.local_addr().unwrap());
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_nodelay(true).unwrap();
+    let mut raw = "GET /dl HTTP/1.1\r\nHost: localhost\r\n\r\n".repeat(N - 1);
+    raw.push_str("GET /dl HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    let mut w = s.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let _ = w.write_all(raw.as_bytes());
+    });
+    // Bodies are all b'x', so a head is found by its status line alone.
+    let (mut got, mut heads, mut bytes, mut b) = (Vec::new(), 0, 0, vec![0u8; 64 << 10]);
+    while let Ok(k) = s.read(&mut b) {
+        if k == 0 {
+            break;
+        }
+        bytes += b[..k].iter().filter(|&&c| c == b'x').count();
+        got.extend_from_slice(&b[..k]);
+        heads += got.windows(13).filter(|w| *w == b"HTTP/1.1 200 ").count();
+        let keep = got.len().saturating_sub(12);
+        got.drain(..keep);
+    }
+    let _ = writer.join();
+    server.drain(Duration::from_secs(5));
+    assert_eq!(heads, N, "every download was answered");
+    assert!(bytes >= N * (BUF + 1), "every body arrived whole");
+}

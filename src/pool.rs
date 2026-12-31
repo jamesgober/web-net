@@ -324,7 +324,7 @@ pub(crate) struct Work {
     name: &'static str,
     threads: usize,
     shared: Arc<Shared>,
-    started: OnceLock<bool>,
+    pub(crate) started: OnceLock<bool>,
 }
 
 struct Shared {

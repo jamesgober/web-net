@@ -1385,3 +1385,56 @@ fn test_a_third_address_is_answered_while_two_are_busy() {
     s.drain(Duration::from_secs(2));
     assert_eq!(got, 200);
 }
+
+/// Sends `n` GETs of `path` on one connection without waiting, the last one
+/// closing it, and counts the 200 answers as they arrive.
+fn pipeline(a: SocketAddr, path: &str, n: usize) -> usize {
+    let mut s = TcpStream::connect(a).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    s.set_nodelay(true).unwrap();
+    let mut raw = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").repeat(n - 1);
+    raw.push_str(&format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+    ));
+    let mut w = s.try_clone().unwrap();
+    let writer = spawn(move || {
+        let _ = w.write_all(raw.as_bytes());
+    });
+    let (mut got, mut seen, mut b) = (Vec::new(), 0, vec![0u8; 64 << 10]);
+    while let Ok(k) = s.read(&mut b) {
+        if k == 0 {
+            break;
+        }
+        got.extend_from_slice(&b[..k]);
+        seen += got.windows(13).filter(|w| *w == b"HTTP/1.1 200 ").count();
+        let keep = got.len().saturating_sub(12);
+        got.drain(..keep);
+    }
+    let _ = writer.join();
+    seen
+}
+
+/// Ten thousand requests to a marked route, sent at once on one connection,
+/// are all answered in turn, whether a pool thread or the worker itself
+/// finishes each reply.
+#[test]
+fn test_ten_thousand_pipelined_requests_to_a_marked_route_are_all_answered() {
+    let _alone = alone();
+    for on_the_worker in [false, true] {
+        let app = quick(App::builder().pool(WorkClass::Cpu, 2, 64), WorkClass::Cpu)
+            .build()
+            .unwrap();
+        if on_the_worker {
+            app.parts.cpu.started.set(false).unwrap();
+        }
+        let s = Server::builder()
+            .listener(ListenerSpec::tcp("edge", "127.0.0.1:0"))
+            .keep_alive(serve_net::KeepAlive::new().max_requests(20_000))
+            .workers(Workers::reactor(2))
+            .serve(app)
+            .unwrap();
+        let answered = pipeline(s.local_addr().unwrap(), "/fast", 10_000);
+        s.drain(Duration::from_secs(2));
+        assert_eq!(answered, 10_000, "jobs on the worker: {on_the_worker}");
+    }
+}
