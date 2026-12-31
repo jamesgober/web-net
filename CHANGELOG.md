@@ -13,6 +13,75 @@
 
 ---
 
+## [0.17.0] - 2026-12-31
+
+Slow handlers no longer hold up other requests.
+
+### Added
+
+- Routes marked `.work(WorkClass::Cpu)` or `.work(WorkClass::Io)` now run
+  their hooks and handler on a bounded pool and answer through serve-net's
+  deferred reply, so a handler that computes or waits for a while holds up
+  no other request on its worker. The gate, the route's rules, the
+  checkpoint and the CSRF check still run on the worker first, so a refused
+  request never takes a place in a pool. The checkpoint is asked again on
+  the pool thread, since a session can be revoked while a request waits.
+- `Builder::pool(class, threads, queue)` sets the pool for `Cpu` or `Io`.
+  `Cpu` defaults to a thread for every two cores (at least one), so slow
+  handlers never take every core from the request threads, with twice as
+  many waiting places; `Io` to `DEFAULT_IO_POOL` (16 threads, 64 places).
+  The two pools never share threads, and threads start with the first
+  request that needs them. `0` threads keeps that class on the worker.
+- Pools are fair. No client holds more than a quarter of a pool's places,
+  counted by the client address serve-net trusts. An IPv6 address counts
+  by its /64, and its /48 may hold half. With no address to trust (a Unix
+  socket, FastCGI, a proxy on this machine that names no client) no share
+  applies; a program behind such a door gives its own key through
+  `Gate::pool_claim`, from the address its front hands on.
+- `Gate::pool_claim` and `PoolClaim` (`of`, `address`, `key`, `shared`,
+  `kept_for`): a gate can count clients its own way and vouch for a request
+  it knows (a returning browser, say) with its account. A quarter more
+  places, on top of the pool's own, wait only for vouched requests: one
+  per account at a time, and at most a quarter of them per client (a /48
+  half), so many accounts from one place cannot take them all. A crowd
+  never locks such a browser out. The default counts by address and
+  vouches for no one; existing gates need no change.
+- A full pool answers 503 with `Retry-After: 1` at once, with the event
+  code `pool.busy`.
+- `Gate::pool_needs(class)`: the fewest threads a pool needs for the
+  gate's own work (checks that wait inside a cap of their own). `build`
+  refuses an app whose routes use a smaller pool, so the mistake shows at
+  the start rather than under load. The default needs nothing.
+- `web_net::WorkClass`, re-exported from serve-net, so marking a route
+  needs no direct serve-net dependency.
+- `App::respond_owned`: as `respond` with an identity the wrapper made,
+  handed over so that a marked route can take it to its pool.
+
+### Changed
+
+- `.work(..)` used to be a label for a dispatcher in front of the app; it
+  now moves the handler. Handlers need nothing new: they were already
+  `Send + Sync + 'static`.
+- Which class to pick: `Cpu` for work that computes without bound, `Io`
+  for work that waits, including work that computes only behind a cap of
+  its own that may make it wait.
+- A client that leaves while its request waits for a pool thread may not
+  be noticed before the reply's deadline, so its handler may still run;
+  its answer is dropped and its place comes back.
+- A reply made on a pool is reported as not keepable by a cache in front.
+- A wrapper calling `App::respond` with an identity it lends keeps every
+  route on its own thread, as before. One calling `respond(.., None, ..)`
+  or `respond_owned` gets `Outcome::Deferred` for a marked route and must
+  pass it on as it is, without writing to the reply.
+- A handler that is running when the app is dropped finishes first: a pool
+  job keeps what the app holds alive until it ends. A stop waits for
+  running handlers until the drain time.
+- A part handed back to serve-net is given up after 5 seconds of a full
+  completion queue, instead of being retried without end.
+- Needs serve-net 0.12.6 or later.
+
+---
+
 ## [0.16.2] - 2026-12-11
 
 Reader threads are on by default.
@@ -685,7 +754,8 @@ The scaffold and the plan. No functional code yet.
 - `dev/PLAN.md` (purpose, scope, architecture, threats, ecosystem, open
   decisions, decision log), `dev/DIRECTIVES.md`, and `dev/ROADMAP.md`.
 
-[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.16.2...HEAD
+[Unreleased]: https://github.com/jamesgober/web-net/compare/v0.17.0...HEAD
+[0.17.0]: https://github.com/jamesgober/web-net/compare/v0.16.2...v0.17.0
 [0.16.2]: https://github.com/jamesgober/web-net/compare/v0.16.1...v0.16.2
 [0.16.1]: https://github.com/jamesgober/web-net/compare/v0.16.0...v0.16.1
 [0.16.0]: https://github.com/jamesgober/web-net/compare/v0.15.0...v0.16.0

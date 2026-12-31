@@ -6,6 +6,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serve_net::WorkClass;
 use serve_net::testing::TestConnection;
 use web_net::{App, Group, get};
 
@@ -77,12 +78,43 @@ fn test_warm_pipeline_adds_no_allocation() {
     });
 
     let req = b"GET /app/users/7 HTTP/1.1\r\nHost: Example.COM\r\nAccept: text/html\r\nAccept-Encoding: gzip\r\n\r\n";
+    // The same quick route on an app whose other routes run on pools.
+    let pooled = App::builder()
+        .host("example.com")
+        .base("/app")
+        .pool(WorkClass::Cpu, 2, 4)
+        .pool(WorkClass::Io, 2, 4)
+        .route(
+            get("/report", |cx| cx.text(200, "report"))
+                .public()
+                .work(WorkClass::Cpu),
+        )
+        .route(
+            get("/export", |cx| cx.text(200, "export"))
+                .public()
+                .work(WorkClass::Io),
+        )
+        .group(
+            Group::at("/users")
+                .public()
+                .route(get("/:id", |cx| cx.text(200, "user 7"))),
+        )
+        .build()
+        .unwrap();
     let base = per_request(&mut TestConnection::new(raw), req);
     let web = per_request(&mut TestConnection::new(app), req);
-    eprintln!("allocations per request: serve-net alone {base:.2}, through web-net {web:.2}");
+    let with_pools = per_request(&mut TestConnection::new(pooled), req);
+    eprintln!(
+        "allocations per request: serve-net alone {base:.2}, through web-net {web:.2}, with pools {with_pools:.2}"
+    );
     assert!(
         web <= base,
         "web-net adds {:.2} allocations per request ({web:.2} against {base:.2})",
         web - base
+    );
+    assert!(
+        with_pools <= base,
+        "a quick route next to pooled ones adds {:.2} allocations per request",
+        with_pools - base
     );
 }

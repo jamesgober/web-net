@@ -148,6 +148,208 @@ pub trait Gate: Send + Sync + 'static {
         rule: &Self::Rule,
         req: &Request<'_>,
     ) -> Result<(), Denial>;
+
+    /// How a request that passed every check may use a work pool (a route
+    /// marked `WorkClass::Cpu` or `Io`, see
+    /// [`Builder::pool`](crate::Builder::pool)). Asked on the request
+    /// thread, before a place is taken.
+    ///
+    /// The default counts the request by its client address
+    /// ([`PoolClaim::of`]): no address holds more than a quarter of a pool's
+    /// places (an IPv6 /48 half). Behind a door with no address to trust (a
+    /// Unix socket, FastCGI, a proxy on this machine that names no client)
+    /// every request counts as no one in particular and no share applies:
+    /// such a program gives its own key here, from the address its front
+    /// hands on ([`PoolClaim::address`]). A gate marks a request it knows (a
+    /// returning browser, say) with [`kept_for`](PoolClaim::kept_for) and
+    /// its account: each pool keeps a quarter more places, on top of its
+    /// own, for those, so a crowd of other requests never locks it out.
+    /// Vouch only for what is rare and proven; a mark anyone can get is no
+    /// mark.
+    ///
+    /// ```
+    /// use web_net::{Denial, Gate, Guest, PoolClaim, Request};
+    ///
+    /// struct Door;
+    /// impl Gate for Door {
+    ///     type Identity = Guest;
+    ///     type Rule = ();
+    ///     fn authenticate(&self, _: &Request<'_>) -> Result<Guest, Denial> {
+    ///         Ok(Guest)
+    ///     }
+    ///     fn authorize(&self, _: &Guest, _: &(), _: &Request<'_>) -> Result<(), Denial> {
+    ///         Ok(())
+    ///     }
+    ///     fn pool_claim(&self, _: &Guest, req: &Request<'_>) -> PoolClaim {
+    ///         // A real gate checks a signed cookie and reads its account.
+    ///         let account = req.header_str("x-known-account").and_then(|v| v.parse().ok());
+    ///         let claim = PoolClaim::of(req);
+    ///         match account {
+    ///             Some(account) => claim.kept_for(account),
+    ///             None => claim,
+    ///         }
+    ///     }
+    /// }
+    /// ```
+    fn pool_claim(&self, who: &Self::Identity, req: &Request<'_>) -> PoolClaim {
+        let _ = who;
+        PoolClaim::of(req)
+    }
+
+    /// The fewest threads the pool of `class` must have for this gate's own
+    /// work: a gate whose checks wait inside a cap of their own (a line
+    /// for slow hashing, say) holds up to that many of the pool's threads.
+    /// [`Builder::build`](crate::Builder::build) refuses an app whose routes
+    /// use a pool smaller than this, so the mistake shows at the start, not
+    /// under load. The default needs nothing.
+    ///
+    /// ```
+    /// use serve_net::WorkClass;
+    /// use web_net::{App, Denial, Gate, Guest, Request, get};
+    ///
+    /// struct Capped;
+    /// impl Gate for Capped {
+    ///     type Identity = Guest;
+    ///     type Rule = ();
+    ///     fn authenticate(&self, _: &Request<'_>) -> Result<Guest, Denial> {
+    ///         Ok(Guest)
+    ///     }
+    ///     fn authorize(&self, _: &Guest, _: &(), _: &Request<'_>) -> Result<(), Denial> {
+    ///         Ok(())
+    ///     }
+    ///     fn pool_needs(&self, class: WorkClass) -> usize {
+    ///         if class == WorkClass::Io { 20 } else { 0 }
+    ///     }
+    /// }
+    ///
+    /// let route = || get("/in", |cx| cx.text(200, "in")).public().work(WorkClass::Io);
+    /// let small = App::with_gate(Capped).pool(WorkClass::Io, 10, 64).route(route()).build();
+    /// assert!(small.is_err());
+    /// let big = App::with_gate(Capped).pool(WorkClass::Io, 36, 64).route(route()).build();
+    /// assert!(big.is_ok());
+    /// ```
+    fn pool_needs(&self, class: serve_net::WorkClass) -> usize {
+        let _ = class;
+        0
+    }
+}
+
+/// How a request may use a work pool: the client it counts as, and the
+/// account a place is kept for. See [`Gate::pool_claim`].
+///
+/// ```
+/// use web_net::PoolClaim;
+///
+/// let a = PoolClaim::key(7);
+/// assert!(!a.is_kept());
+/// assert!(a.kept_for(42).is_kept());
+/// assert!(!PoolClaim::shared().is_kept());
+/// let v6 = PoolClaim::address("2001:db8:1:2::7".parse().unwrap());
+/// assert_eq!(v6, PoolClaim::address("2001:db8:1:2::99".parse().unwrap()));
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolClaim {
+    /// The client: an address (IPv6 by its /64) or the program's key.
+    pub(crate) client: Option<u128>,
+    /// An IPv6 client's /48, which one customer often holds whole.
+    pub(crate) wide: Option<u128>,
+    /// The account a place is kept for.
+    pub(crate) account: Option<u128>,
+}
+
+impl PoolClaim {
+    /// Counted by the client address serve-net trusts for this request
+    /// (the peer, or the address a trusted proxy named), as
+    /// [`address`](Self::address) counts it.
+    ///
+    /// With no address it can trust (unknown, a Unix socket, FastCGI, or a
+    /// peer on this machine that is not a trusted proxy) the request counts
+    /// as no one in particular and no share applies, since every client
+    /// would look like one. A program behind such a door gives its own key
+    /// from what its front hands on, in its gate's
+    /// [`pool_claim`](Gate::pool_claim): [`address`](Self::address) with
+    /// the client address the front reports, or [`key`](Self::key).
+    #[must_use]
+    pub fn of(req: &Request<'_>) -> Self {
+        use serve_net::IngressKind;
+        let client = req.env.client();
+        match (client.ingress(), client.addr()) {
+            (IngressKind::Unix | IngressKind::FastCgi, _) | (_, None) => Self::shared(),
+            (IngressKind::Direct | IngressKind::DirectTls, Some(a)) if a.is_loopback() => {
+                Self::shared()
+            }
+            (_, Some(a)) => Self::address(a),
+        }
+    }
+
+    /// Counted by a client address. An IPv4 address counts alone. An IPv6
+    /// address counts by its /64, which one client usually holds whole, and
+    /// by its /48, which one customer often holds: a /64 may hold a quarter
+    /// of a pool's places, a /48 half.
+    #[must_use]
+    pub fn address(addr: std::net::IpAddr) -> Self {
+        use std::net::IpAddr;
+        match addr {
+            IpAddr::V4(a) => Self {
+                client: Some(u128::from(u32::from(a))),
+                wide: None,
+                account: None,
+            },
+            IpAddr::V6(a) => match a.to_ipv4_mapped() {
+                Some(v4) => Self::address(IpAddr::V4(v4)),
+                None => {
+                    let bits = u128::from(a);
+                    Self {
+                        client: Some((bits >> 64) | (1 << 127)),
+                        wide: Some(bits >> 80),
+                        account: None,
+                    }
+                }
+            },
+        }
+    }
+
+    /// Counted by `key`: the program's own way of telling clients apart
+    /// (the same one its limits count by), which may hold a quarter of a
+    /// pool's places.
+    #[must_use]
+    pub const fn key(key: u128) -> Self {
+        Self {
+            client: Some(key),
+            wide: None,
+            account: None,
+        }
+    }
+
+    /// Counted as no one in particular: no share applies.
+    #[must_use]
+    pub const fn shared() -> Self {
+        Self {
+            client: None,
+            wide: None,
+            account: None,
+        }
+    }
+
+    /// The same claim, vouched for: a place is kept for `account` (a known
+    /// browser's account, say). Each pool keeps a quarter more places, on
+    /// top of its own, for such claims. An account holds at most one of
+    /// them at a time, and a client at most a quarter of them (a /48 half),
+    /// so many accounts from one place cannot take them all. Past that, the
+    /// claim counts like any other.
+    #[must_use]
+    pub const fn kept_for(self, account: u128) -> Self {
+        Self {
+            account: Some(account),
+            ..self
+        }
+    }
+
+    /// Whether a place is kept for it.
+    #[must_use]
+    pub const fn is_kept(&self) -> bool {
+        self.account.is_some()
+    }
 }
 
 /// A rule that cannot be made: the rule type of [`Open`], whose routes can

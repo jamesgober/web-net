@@ -38,6 +38,7 @@ from the code. The design and its reasons are in
   - [A typed engine](#a-typed-engine)
   - [A dynamic engine](#a-dynamic-engine)
 - [Streaming bodies](#streaming-bodies)
+- [Slow handlers: work pools](#slow-handlers-work-pools)
 - [Static files and health](#static-files-and-health)
 - [Headers, caching, compression, CORS](#headers-caching-compression-cors)
 - [Hooks](#hooks)
@@ -266,7 +267,7 @@ assert_eq!(r.text(), "a/b.txt");
 | `form_limits(form_net::Limits)` | the budgets for its forms |
 | `cors(Cors)` | its CORS policy |
 | `cache(CachePolicy)` | its `Cache-Control` |
-| `work(WorkClass)` | serve-net's work class, for admission (default `Quick`) |
+| `work(WorkClass)` | how the handlers behave (default `Quick`); `Cpu` and `Io` run them on the app's pool for that class (see [Slow handlers](#slow-handlers-work-pools)) |
 
 `Group` methods: `at(prefix)`, `route(Route)`, `group(Group)`, `public()`,
 `allow(rule)`, `cors(Cors)`, `cache(CachePolicy)`. A group's rule holds for
@@ -618,6 +619,82 @@ assert!(text.contains("content-range: bytes 999900-999999/1000000"));
 - At most 16,384 replies in parts (files and streams together) run at once
   per application; past that a new one is 503 with `Retry-After`.
 
+## Slow handlers: work pools
+
+A handler that computes for a while (rendering a large report, resizing an image)
+or waits on something (a database, another service) holds up every other
+request on its serve-net worker. Mark its route `Cpu` or `Io` and it runs
+on a bounded pool instead.
+
+```rust
+use web_net::{App, WorkClass, get};
+
+let app = App::builder()
+    .pool(WorkClass::Cpu, 4, 8)
+    .route(get("/report", |cx| cx.text(200, "report")).work(WorkClass::Cpu))
+    .build()?;
+let r = serve_net::testing::respond(&app, b"GET /report HTTP/1.1\r\nHost: localhost\r\n\r\n");
+assert_eq!(r.text(), "report");
+# Ok::<(), web_net::BuildError>(())
+```
+
+| Item | What it is |
+|---|---|
+| `Route::work(WorkClass::Cpu)`, `Route::work(WorkClass::Io)` | the route's hooks and handler run on that class's pool |
+| `Builder::pool(class, threads, queue)` | the pool for `Cpu` or `Io`: threads, and requests waiting for one. At most 1,024 threads and 65,536 places; `0` threads runs that class on the worker |
+| `DEFAULT_IO_POOL` | `(16, 64)`; the `Cpu` pool defaults to a thread for every two cores (at least one) and twice as many places |
+| `Gate::pool_claim(who, req) -> PoolClaim` | who the request counts as, and whether a place is kept for it; the default is `PoolClaim::of(req)` |
+| `PoolClaim::of(req)`, `PoolClaim::address(ip)`, `PoolClaim::key(u128)`, `PoolClaim::shared()` | counted by the trusted client address, by an address the program hands in, by its own key, or by no one |
+| `.kept_for(account)`, `.is_kept()` | vouched for, with a place kept for that account |
+| `App::respond_owned(req, env, who, reply)` | as `respond`, with the wrapper's identity handed over so a marked route can use its pool |
+| `Gate::pool_needs(class) -> usize` | the fewest threads the gate's own work needs in that pool; `build` refuses a smaller pool that a route uses (default `0`) |
+
+- **Which class**: `Cpu` for work that computes without bound (rendering a
+  large report, resizing an image), `Io` for work that waits (a database,
+  another service), including work that computes only behind a cap of its
+  own that may make it wait, since a waiting thread costs little.
+- **Before the queue**: the gate, the route's rules, the checkpoint and the
+  CSRF check run on the worker, so a refused request never takes a place.
+  The checkpoint is asked again on the pool thread before the hooks.
+- **Fair shares**: no client holds more than a quarter of a pool's places
+  (threads and queue together). The default counts by the client address
+  serve-net trusts. An IPv6 address counts by its /64, which one client
+  usually holds, and by its /48, which one customer often holds and which
+  may hold half.
+- **Behind a door with no address**: on a Unix socket, behind FastCGI, or
+  behind a proxy on this machine that names no client, every request
+  looks alike, so no share applies. A program there must give its own key
+  in its gate's `pool_claim`, from the address its front hands on:
+  `PoolClaim::address(ip)`, or `PoolClaim::key(..)`.
+- **Kept places**: a quarter more places, on top of the pool's own, wait
+  only for requests the gate vouches for (`PoolClaim::kept_for(account)`),
+  so a crowd never locks out a browser the gate knows. An account holds at
+  most one at a time, and a client at most a quarter of them (a /48 half),
+  so a thousand accounts from one place hold no more than one place would.
+  Past that, a vouched request counts like any other. A gate that vouches
+  for no one leaves no place unused. Vouch only for what is rare and
+  proven.
+- **A full pool**: no place left for the request answers 503 with
+  `Retry-After: 1` at once, reported with the code `pool.busy`. The
+  browser shows the app's 503 page.
+- **On the pool thread**: the hooks and the handler run as on the worker,
+  with the request's head and body copied (and zeroed when dropped).
+  Errors, cookies, the gate's cookie, templates and streamed replies work
+  the same. A panic answers 500 and the thread goes on.
+- **Separate pools**: `Cpu` and `Io` never lend each other threads. Threads
+  start with the first request that needs them.
+- **Nobody waiting**: a job whose reply deadline passed or whose server is
+  stopping does not run. A client that leaves while its request waits may
+  not be noticed before the reply's deadline, so its handler may still
+  run; its answer is dropped and its place comes back. A stop waits for running handlers until the drain
+  time. A running handler keeps what the app holds alive until it ends.
+- **Caching**: a reply made on a pool is reported as not keepable
+  (`Cacheable::No`), since the report leaves before the reply is made.
+- **Behind a wrapper**: `respond` with an identity the wrapper lends runs
+  every route on the wrapper's thread. `respond(.., None, ..)` and
+  `respond_owned` return `Outcome::Deferred` for a marked route; pass it on
+  as it is.
+
 ## Static files and health
 
 ```rust
@@ -810,6 +887,7 @@ assert_eq!(r.text(), "hi");
 |---|---|
 | `App::listen(addr)` | serve on `addr` with serve-net's defaults; `Result<serve_net::Running, serve_net::ServeError>` |
 | `App::respond(req, env, who, reply)` | one request; `who: Option<&Identity>`; returns `Served` |
+| `App::respond_owned(req, env, who, reply)` | one request with the wrapper's identity handed over, so marked routes use their pools |
 | `Served { outcome, route, cache }`, `Cacheable::{No, Guests { max_age }}` | what ran |
 | `App::classify(&HttpHead)` | `Classified { route: Option<RouteId>, work }` before admission, without answering or calling the gate |
 | `RouteId(u32)` | a route, stable for the app's lifetime |
@@ -904,6 +982,8 @@ assert_eq!(web_net::VERSION.split('.').count(), 3);
 - `INLINE_LIMIT`: files up to this size are read whole.
 - `DEFAULT_STREAM_BUFFER`: the buffer a streamed body reads into, 64 KiB.
 - `DEFAULT_CSP`: the default content security policy.
+- `DEFAULT_IO_POOL`: the `Io` pool's threads and waiting places, (16, 64).
+- `WorkClass`: serve-net's work class, for `Route::work` and `Builder::pool`.
 - `cookie_net`, `csrf_sec`, `form_net`: the crates web-net uses, at the
   versions it uses, for `Context::set_cookie`, `Builder::csrf`, and `Context::form`.
 

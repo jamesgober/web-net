@@ -400,17 +400,19 @@ impl<I: 'static, R, E: Render> Route<I, R, E> {
         self
     }
 
-    /// How the handlers behave: `Quick` (the default), `Io`, or `Cpu`. A
-    /// dispatcher in front of web-net reads it through
-    /// [`App::classify`](crate::App::classify) to move slow work off the
-    /// connection's worker.
+    /// How the handlers behave: `Quick` (the default), `Io`, or `Cpu`. The
+    /// handlers of a route marked `Cpu` or `Io` run on the application's
+    /// pool for that class ([`Builder::pool`](crate::Builder::pool)), so a
+    /// slow handler holds up no other request on serve-net's worker. The
+    /// gate, the route's rules, the checkpoint and the CSRF check still run
+    /// on the worker first. A dispatcher in front of web-net can read the
+    /// class through [`App::classify`](crate::App::classify).
     ///
     /// ```
     /// use serve_net::WorkClass;
     /// use web_net::{App, get};
     ///
-    /// // The report waits on a database: a dispatcher can run it off the
-    /// // connection's worker.
+    /// // The report waits on a database: it runs on the Io pool.
     /// let app = App::builder()
     ///     .route(get("/report", |cx| cx.text(200, "report")).work(WorkClass::Io))
     ///     .build()?;
