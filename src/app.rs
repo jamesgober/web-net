@@ -1168,18 +1168,24 @@ impl<G: Gate, E: Render> Builder<G, E> {
     ///
     /// Every pool is fair. No client holds more than a quarter of its places
     /// (threads and queue together), counted by the client address or by the
-    /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). While
-    /// others wait, a client runs at most a quarter of the threads, and more
-    /// only while a quarter of the threads open to everyone stays free: of
-    /// 16 threads one address alone runs at most 12. A quarter more places,
-    /// on top, wait only for requests the gate vouches for; those start at
-    /// the next free thread ahead of the rest, except that one other request
-    /// goes after every three of them, and from 4 threads up a thread is
-    /// kept for them.
+    /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). A
+    /// request starts only while its client runs fewer requests than threads
+    /// stand idle (a /48 three times that), so threads are left for whoever
+    /// comes next: of 16 threads one address alone runs at most 8, a second
+    /// 4, then 2, 1 and 1. A few clients busy at once use about k/(k+1) of
+    /// the threads while their requests wait; give the pool more threads if
+    /// one client needs more, or, for one big client of the program's own,
+    /// no client key at all ([`PoolClaim::shared`](crate::PoolClaim::shared)).
+    /// A quarter more places, on top, wait only for requests the gate vouches
+    /// for; those are counted apart and go ahead of the rest, except that one
+    /// other request goes after every three of them, and from 4 threads up a
+    /// thread is kept for them.
     ///
-    /// Sizes: serve-net parks at most 4,096 deferred requests per worker by
-    /// default and answers 503 past that, and each waiting request holds a
-    /// copy of its body.
+    /// Sizes: the line is meant for up to about 640 waiting requests per
+    /// pool, since choosing the next one looks through those waiting.
+    /// serve-net parks at most 4,096 deferred requests per worker by default
+    /// and answers 503 past that, and each waiting request holds a copy of
+    /// its body.
     ///
     /// Defaults: `Cpu` has a thread for every two cores (at least one), so
     /// slow handlers never take every core from the request threads, and
@@ -1191,7 +1197,8 @@ impl<G: Gate, E: Render> Builder<G, E> {
     /// large report, resizing an image). `Io` for work that waits (a
     /// database, another service), including work that computes only behind
     /// a cap of its own that may make it wait, since a waiting thread costs
-    /// little.
+    /// little. Work shorter than about 50 µs belongs inline, unmarked: the
+    /// hand-off to a pool and back costs more than it saves.
     ///
     /// ```
     /// use serve_net::WorkClass;
@@ -3513,6 +3520,8 @@ fn hand_over(
     streams: &assets::Streams,
     key: assets::StreamKey,
 ) {
+    #[cfg(test)]
+    crate::pool::note_hand_over();
     let last = match outcome {
         Outcome::More => false,
         Outcome::Done => true,

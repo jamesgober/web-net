@@ -156,8 +156,10 @@ pub trait Gate: Send + Sync + 'static {
     ///
     /// The default counts the request by its client address
     /// ([`PoolClaim::of`]): no address holds more than a quarter of a pool's
-    /// places, nor runs more than a quarter of its threads while others
-    /// wait (an IPv6 /48 half). Behind a door with no address to trust (a
+    /// places (an IPv6 /48 half), and its request starts only while it runs
+    /// fewer than threads stand idle (a /48 three times that). A client of
+    /// the program's own that should have every thread gets
+    /// [`PoolClaim::shared`]: no share applies. Behind a door with no address to trust (a
     /// Unix socket, FastCGI, any address on this machine) every request
     /// counts as no one in particular and no share applies: such a program
     /// gives its own key here, from the address its front hands on
@@ -165,8 +167,9 @@ pub trait Gate: Send + Sync + 'static {
     ///
     /// A gate marks a request it knows (a returning browser, say) with
     /// [`kept_for`](PoolClaim::kept_for) and its account. Each pool keeps a
-    /// quarter more places, on top of its own, for those, and starts them
-    /// at the next free thread ahead of the rest, except that one other
+    /// quarter more places, on top of its own, for those. Their running
+    /// requests are counted apart from the client's others, so neither holds
+    /// the other back, and they go ahead of the rest, except that one other
     /// request goes after every three of them. From 4 threads up a thread is
     /// kept for them once the pool has seen one. Vouch only for what is rare
     /// and proven; a mark anyone can get is no mark.

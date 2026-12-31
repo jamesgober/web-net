@@ -14,16 +14,17 @@
 //!   half). A quarter more, on top, is kept for requests the gate vouches
 //!   for (see `Gate::pool_claim`): one per account, a quarter of those per
 //!   client.
-//! - Threads: a client runs at most a quarter of them at once (a /48 half)
-//!   while others wait. A free thread takes the oldest vouched job whose
-//!   client has room, then the oldest other job whose client has room;
-//!   after three vouched starts in a row another job goes first, if one
-//!   waits. A job whose client already runs its share starts only if a
-//!   quarter of the threads open to everyone stays free after it. From four
-//!   threads up one thread takes only vouched jobs, once the pool has seen
-//!   one.
+//! - Threads: a job starts only while its client runs fewer jobs of its
+//!   kind (vouched or not) than threads stand idle to it, and its /48 fewer
+//!   than three times that. A job with no client key has no such limit. A
+//!   free thread takes the oldest vouched job with room, then the oldest
+//!   other job with room; after three vouched starts in a row another job
+//!   goes first, if one waits. From four threads up one thread takes only
+//!   vouched jobs, once the pool has seen one.
 //! - Jobs nobody waits for any more (the client left, the reply deadline
-//!   passed) leave the line and give their places back within [`SWEEP`].
+//!   passed) give their places back when they are found: before a refusal
+//!   (the whole line at most once per [`REFUSAL_SWEEP`]), at the front of
+//!   the line every [`SWEEP`], and anywhere in it every [`FULL_SWEEP`].
 //!
 //! Readers: only a reply whose last read was slow ([`SLOW`] or more) sends
 //! its next part to a reader. A read from the page cache takes
@@ -46,6 +47,18 @@ pub(crate) const SLOW: Duration = Duration::from_millis(1);
 /// them every [`FULL_SWEEP`].
 pub(crate) const SWEEP: Duration = Duration::from_millis(10);
 const FULL_SWEEP: Duration = Duration::from_secs(1);
+
+/// The shortest time between two looks over the whole line before a
+/// refusal, so a flood of refused requests cannot make them dear.
+const REFUSAL_SWEEP: Duration = Duration::from_millis(1);
+
+/// Drops jobs nobody waits for any more, each on its own: one whose drop
+/// panics (a gate's identity, say) costs no thread and skips no other.
+fn drop_quietly(dead: impl IntoIterator<Item = Waiting>) {
+    for w in dead {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(w)));
+    }
+}
 
 /// Vouched starts in a row before another waiting job goes first.
 const VOUCHED_RUN: u32 = 3;
@@ -101,11 +114,14 @@ impl Count {
     }
 }
 
-/// What a running job is counted against.
+/// What a running job is counted against: vouched jobs apart from the
+/// rest, as their places are, so neither kind holds the other back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Run {
     Client(ClientKey),
     Wide(u128),
+    KeptClient(ClientKey),
+    KeptWide(u128),
 }
 
 /// Who a place in a work pool belongs to.
@@ -140,7 +156,14 @@ impl Claim {
     }
 
     fn runs(&self) -> [Option<Run>; 2] {
-        [self.client.map(Run::Client), self.wide.map(Run::Wide)]
+        if self.is_kept() {
+            [
+                self.client.map(Run::KeptClient),
+                self.wide.map(Run::KeptWide),
+            ]
+        } else {
+            [self.client.map(Run::Client), self.wide.map(Run::Wide)]
+        }
     }
 }
 
@@ -237,17 +260,41 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    fn new(place: Place, running: Option<Arc<Shared>>) -> Self {
+        #[cfg(test)]
+        HELD_HERE.with(|n| n.set(n.get() + 1));
+        Self { place, running }
+    }
+
     /// For a job run on the caller's thread: only the place.
     pub(crate) fn inline(place: Place) -> Self {
-        Self {
-            place,
-            running: None,
-        }
+        Self::new(place, None)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Places this thread holds for running jobs (tests).
+    static HELD_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Replies handed over by a thread that still held its job's place (tests):
+/// the place goes back before the answer leaves.
+#[cfg(test)]
+pub(crate) static HANDED_OVER_HOLDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Notes a reply handed over while this thread holds a job's place (tests).
+#[cfg(test)]
+pub(crate) fn note_hand_over() {
+    if HELD_HERE.with(std::cell::Cell::get) > 0 {
+        HANDED_OVER_HOLDING.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        #[cfg(test)]
+        HELD_HERE.with(|n| n.set(n.get().saturating_sub(1)));
         let Some(shared) = self.running.take() else {
             return;
         };
@@ -346,8 +393,11 @@ struct State {
     /// A vouched request came: from four threads up one is kept for them.
     vouched_seen: bool,
     stop: bool,
-    /// When the whole line was last looked over.
+    /// When the whole line was last looked over by the sweeper, and before
+    /// a refusal, with how long that took.
     swept: Instant,
+    refusal_swept: Option<Instant>,
+    refusal_sweep: Duration,
 }
 
 impl State {
@@ -423,61 +473,46 @@ impl State {
         self.running.get(&run).copied().unwrap_or(0)
     }
 
-    /// Whether a job of `claim` stays within its client's share of the
-    /// threads: `shares` for a client and a /48.
-    fn has_room(&self, w: &Waiting, shares: [usize; 2]) -> bool {
+    /// Whether a job may start with `idle` threads free to it: its client
+    /// runs fewer jobs of its kind than that, and its /48 fewer than three
+    /// times that. A job with no client key has no such limit.
+    fn has_room(&self, w: &Waiting, idle: usize) -> bool {
         let Some(claim) = w.place.claim() else {
             return true;
         };
-        claim
-            .runs()
-            .iter()
-            .zip(shares)
-            .all(|(run, share)| run.is_none_or(|r| self.runs(r) < share))
+        let [client, wide] = claim.runs();
+        client.is_none_or(|r| self.runs(r) < idle)
+            && wide.is_none_or(|r| self.runs(r) < idle.saturating_mul(3))
     }
 
     /// The next job for a free thread, if one may start; jobs found gone on
     /// the way go to `dead`, to be dropped without the lock.
+    ///
+    /// The oldest vouched job with room goes first, then the oldest other
+    /// job with room; after three vouched starts in a row the other goes
+    /// first. A vouched job may take any idle thread; another job only the
+    /// threads open to everyone, all but one from four threads up once the
+    /// pool has seen a vouched request.
     fn pick(&mut self, dead: &mut Vec<Waiting>) -> Option<Waiting> {
         let threads = self.threads;
-        if self.busy >= threads {
-            return None;
-        }
         let open = threads - usize::from(threads >= 4 && self.vouched_seen);
-        let idle = if threads >= 2 {
-            open.div_ceil(4).max(1)
-        } else {
-            0
-        };
-        let shares = [threads.div_ceil(4).max(1), threads.div_ceil(2).max(1)];
         loop {
-            let open_room = self.busy_open < open;
-            let vouched = self.vouched.iter().position(|w| self.has_room(w, shares));
-            let other = if open_room {
-                self.open.iter().position(|w| self.has_room(w, shares))
+            let idle = threads.saturating_sub(self.busy);
+            if idle == 0 {
+                return None;
+            }
+            let idle_open = open.saturating_sub(self.busy_open).min(idle);
+            let vouched = self.vouched.iter().position(|w| self.has_room(w, idle));
+            let other = if idle_open > 0 {
+                self.open.iter().position(|w| self.has_room(w, idle_open))
             } else {
                 None
             };
-            let turn = self.streak >= VOUCHED_RUN;
             let (from_vouched, at) = match (vouched, other) {
-                (Some(_), Some(o)) if turn => (false, o),
+                (Some(_), Some(o)) if self.streak >= VOUCHED_RUN => (false, o),
                 (Some(v), _) => (true, v),
                 (None, Some(o)) => (false, o),
-                (None, None) => {
-                    // Past its client's share: only while a quarter of the
-                    // open threads stays free afterwards.
-                    let free = |busy_open: usize| {
-                        open.saturating_sub(busy_open).min(threads - self.busy - 1)
-                    };
-                    let v = !self.vouched.is_empty() && free(self.busy_open) >= idle;
-                    let o = open_room && !self.open.is_empty() && free(self.busy_open + 1) >= idle;
-                    match (v, o) {
-                        (true, true) if turn => (false, 0),
-                        (true, _) => (true, 0),
-                        (false, true) => (false, 0),
-                        (false, false) => return None,
-                    }
-                }
+                (None, None) => return None,
             };
             let line = if from_vouched {
                 &mut self.vouched
@@ -486,7 +521,7 @@ impl State {
             };
             let w = line.remove(at)?;
             if w.task.is_gone() {
-                dead.push(w);
+                dead.push(self.retire(w));
                 continue;
             }
             if let Some(claim) = w.place.claim() {
@@ -522,6 +557,17 @@ impl State {
 
     /// Takes out the jobs nobody waits for any more: the oldest of each
     /// line, or with `all` every one.
+    /// Gives the place of a job nobody waits for back now, under the lock
+    /// that took it off the line: a refusal never sees neither.
+    fn retire(&mut self, mut w: Waiting) -> Waiting {
+        if let Holder::Fair { claim, .. } = &w.place.0 {
+            let claim = *claim;
+            self.give_back(&claim);
+            w.place.0 = Holder::Returned;
+        }
+        w
+    }
+
     fn sweep(&mut self, all: bool) -> Vec<Waiting> {
         let mut dead = Vec::new();
         for line in [&mut self.vouched, &mut self.open] {
@@ -540,7 +586,7 @@ impl State {
                 }
             }
         }
-        dead
+        dead.into_iter().map(|w| self.retire(w)).collect()
     }
 }
 
@@ -575,6 +621,8 @@ impl Work {
             vouched_seen: false,
             stop: false,
             swept: Instant::now(),
+            refusal_swept: None,
+            refusal_sweep: Duration::ZERO,
         };
         Self {
             name,
@@ -616,16 +664,23 @@ impl Work {
         if let Some(claim) = state.admit(client, wide, account) {
             return Some(self.place(claim));
         }
-        // Before a refusal, the oldest jobs nobody waits for any more give
-        // their places back.
-        let dead = state.sweep(false);
-        if dead.is_empty() {
-            return None;
+        // Before a refusal, jobs nobody waits for any more give their places
+        // back: the whole line at most once per REFUSAL_SWEEP (less often
+        // when looking takes longer than a quarter of that), the oldest
+        // otherwise.
+        let now = Instant::now();
+        let all = state
+            .refusal_swept
+            .is_none_or(|at| now.duration_since(at) >= REFUSAL_SWEEP.max(state.refusal_sweep * 4));
+        let dead = state.sweep(all);
+        if all {
+            state.refusal_swept = Some(now);
+            state.refusal_sweep = now.elapsed();
         }
+        let claim = state.admit(client, wide, account);
         drop(state);
-        drop(dead);
-        let claim = self.shared.lock().admit(client, wide, account)?;
-        Some(self.place(claim))
+        drop_quietly(dead);
+        Some(self.place(claim?))
     }
 
     fn place(&self, claim: Claim) -> Place {
@@ -716,7 +771,8 @@ impl Drop for Work {
         drop(state);
         self.shared.bell.notify_all();
         self.shared.sweeper.notify_all();
-        drop(rest);
+        drop_quietly(rest.0);
+        drop_quietly(rest.1);
     }
 }
 
@@ -740,16 +796,14 @@ fn work(shared: &Arc<Shared>) {
         }
         if picked.is_some() && state.sleeping > 0 && state.busy < state.threads && !state.is_empty()
         {
-            // Another job may be able to start too.
+            // Another job may be able to start too: one finish can make room
+            // for two (test_both_jobs_a_finish_frees_start_while_its_thread_hands_over).
             shared.bell.notify_one();
         }
         drop(state);
-        drop(dead);
+        drop_quietly(dead);
         if let Some(Waiting { task, place }) = picked {
-            let held = Held {
-                place,
-                running: Some(Arc::clone(shared)),
-            };
+            let held = Held::new(place, Some(Arc::clone(shared)));
             // A job that panics drops what it held (its reply's token ends
             // that reply); the thread goes on with the next one.
             let _ = catch_unwind(AssertUnwindSafe(move || task.run(held)));
@@ -787,7 +841,7 @@ fn sweep(shared: &Arc<Shared>) {
         let dead = state.sweep(all);
         if !dead.is_empty() {
             drop(state);
-            drop(dead);
+            drop_quietly(dead);
             state = shared.lock();
         }
     }
@@ -1117,25 +1171,49 @@ mod tests {
     }
 
     #[test]
-    fn test_one_client_runs_its_share_and_leaves_a_quarter_free() {
-        // 16 threads: a client's share is 4, and a job past it starts only
-        // while 4 threads stay free.
-        let work = Work::new("web-net-io", 16, 200);
+    fn test_five_busy_clients_fill_sixteen_threads_eight_four_two_one_one() {
+        // A job starts only while its client runs fewer jobs than threads
+        // stand idle: one client alone takes 8 of 16, the next 4, then 2,
+        // 1 and 1.
+        let work = Work::new("web-net-io", 16, 400);
+        let log = Arc::new(Log::default());
+        let mut name = 0;
+        let mut total = 0;
+        for (client, takes) in [(1u128, 8usize), (2, 4), (3, 2), (4, 1), (5, 1)] {
+            for _ in 0..12 {
+                send(&work, &log, name, client, None);
+                name += 1;
+            }
+            total += takes;
+            until("the client's turn", || running(&work) == total);
+            std::thread::sleep(Duration::from_millis(30));
+            assert_eq!(running(&work), total, "client {client} takes {takes}");
+        }
+        assert_eq!(total, 16);
+        log.release();
+        until("all done", || work.counts() == (0, 0, 0, 0, 0));
+        assert_eq!(log.started().len(), 60);
+    }
+
+    #[test]
+    fn test_a_job_with_no_client_key_has_no_limit() {
+        // A program's own client behind no key: every thread, as many as
+        // it asks for.
+        let work = Work::new("web-net-io", 16, 64);
         let log = Arc::new(Log::default());
         for n in 0..20 {
-            send(&work, &log, n, 1, None);
-        }
-        until("12 running", || running(&work) == 12);
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(running(&work), 12, "one client alone leaves 4 free");
-        // Another client starts at once, and so do three more.
-        for n in 0..4 {
-            send(&work, &log, 100 + n, 2 + u128::from(n), None);
+            let place = work.place_for(None, None, None).expect("a place");
+            let probe = Probe {
+                name: n,
+                gone: Arc::default(),
+                log: Arc::clone(&log),
+            };
+            work.run(place, Box::new(probe));
         }
         until("16 running", || running(&work) == 16);
         log.release();
         until("all done", || work.counts() == (0, 0, 0, 0, 0));
-        assert_eq!(log.started().len(), 24);
+        assert_eq!(log.started().len(), 20);
     }
 
     #[test]
@@ -1258,37 +1336,36 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_the_line_lock_is_short() {
-        // Four callers queue 4,000 jobs of half a millisecond, short for a
-        // handler worth a pool, on 16 threads; the time spent waiting for the
-        // line's lock stays small against the work.
-        let work = Arc::new(Work::new("web-net-io", 16, 4_000));
-        let done = Arc::new(AtomicUsize::new(0));
-        struct Short(Arc<AtomicUsize>);
-        impl Task for Short {
-            fn is_gone(&self) -> bool {
-                false
-            }
-            fn run(self: Box<Self>, held: Held) {
-                let until = Instant::now() + Duration::from_micros(500);
-                while Instant::now() < until {
-                    std::hint::spin_loop();
-                }
-                drop(held);
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
+    /// A job that does nothing but give back what it holds.
+    struct Nothing(Arc<AtomicUsize>);
+
+    impl Task for Nothing {
+        fn is_gone(&self) -> bool {
+            false
         }
+        fn run(self: Box<Self>, held: Held) {
+            drop(held);
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Queues `jobs` jobs from four callers, each job from a client of its
+    /// own, waiting for a place when the pool is full; returns when all ran.
+    fn flood(work: &Arc<Work>, jobs: usize) {
+        let done = Arc::new(AtomicUsize::new(0));
         let callers: Vec<_> = (0..4u128)
             .map(|c| {
-                let work = Arc::clone(&work);
+                let work = Arc::clone(work);
                 let done = Arc::clone(&done);
                 std::thread::spawn(move || {
-                    for n in 0..1_000u128 {
-                        let place = work
-                            .place_for(Some(k(c * 1_000 + n)), None, None)
-                            .expect("a place");
-                        work.run(place, Box::new(Short(Arc::clone(&done))));
+                    for n in 0..(jobs / 4) as u128 {
+                        let place = loop {
+                            match work.place_for(Some(k((c << 64) | n)), None, None) {
+                                Some(place) => break place,
+                                None => std::thread::yield_now(),
+                            }
+                        };
+                        work.run(place, Box::new(Nothing(Arc::clone(&done))));
                     }
                 })
             })
@@ -1296,17 +1373,45 @@ mod tests {
         for c in callers {
             c.join().unwrap();
         }
-        until("all ran", || done.load(Ordering::SeqCst) == 4_000);
+        until("all ran", || done.load(Ordering::SeqCst) == jobs / 4 * 4);
+    }
+
+    #[test]
+    fn test_a_job_takes_few_turns_of_the_line_lock() {
+        // Taking a place, joining the line, starting and giving back: four
+        // turns of the lock per job, and a few for the sweeper and threads
+        // that find nothing to do.
+        let work = Arc::new(Work::new("web-net-io", 16, 4_000));
+        flood(&work, 4_000);
         let locks = work.shared.locks.load(Ordering::Relaxed);
-        let contended = work.shared.contended.load(Ordering::Relaxed);
-        let waited = Duration::from_nanos(work.shared.waited_ns.load(Ordering::Relaxed));
-        // The jobs' own time, summed over the threads.
-        let busy = Duration::from_micros(500) * 4_000;
-        eprintln!("line lock: {contended} of {locks} waited, {waited:?} in all, jobs {busy:?}");
+        eprintln!("{locks} turns of the line lock for 4,000 jobs");
         assert!(
-            waited < busy / 5,
-            "{waited:?} waiting for the lock against {busy:?} of work"
+            locks <= 4_000 * 5,
+            "{locks} turns of the lock for 4,000 jobs"
         );
+    }
+
+    /// The most jobs a second the line passes on 16 threads, with jobs that
+    /// do nothing. A measurement, run by hand in a release build:
+    /// `cargo test --release --lib measure_the_line -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement, run by hand in a release build"]
+    fn measure_the_line() {
+        for _ in 0..3 {
+            let work = Arc::new(Work::new("web-net-io", 16, 65_536));
+            let jobs = 1_000_000;
+            let start = Instant::now();
+            flood(&work, jobs);
+            let took = start.elapsed();
+            let locks = work.shared.locks.load(Ordering::Relaxed);
+            let waited = work.shared.contended.load(Ordering::Relaxed);
+            eprintln!(
+                "{jobs} jobs in {took:?}: {:.0} a second, {:.2} locks a job, {:.0}% waited",
+                jobs as f64 / took.as_secs_f64(),
+                locks as f64 / jobs as f64,
+                100.0 * waited as f64 / locks as f64
+            );
+        }
     }
 
     #[test]
@@ -1322,3 +1427,7 @@ mod tests {
         assert_eq!(rx.recv().unwrap(), 7);
     }
 }
+
+#[cfg(test)]
+#[path = "pool_steps.rs"]
+mod steps;

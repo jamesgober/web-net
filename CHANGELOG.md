@@ -36,12 +36,17 @@ Slow handlers no longer hold up other requests.
   request that needs them. `0` threads keeps that class on the worker.
 - Pools are fair, in places and in threads. No client holds more than a
   quarter of a pool's places, counted by the client address serve-net
-  trusts. While others wait, a client runs at most a quarter of the
-  threads; past that it may use more only while a quarter of the threads
-  open to everyone stays free. With the default 16 `Io` threads one address
-  alone runs at most 12, and a request from anyone else starts at once. An
-  IPv6 address counts by its /64, and its /48 may hold half; IPv4-mapped
-  and NAT64 addresses count as IPv4. With no address to trust (a Unix
+  trusts. A request starts only while its client runs fewer requests than
+  threads stand idle, so threads are always left for whoever comes next.
+  With the default 16 `Io` threads one address alone runs at most 8; a
+  second busy one then gets 4, a third 2, then 1 and 1. The price: a few
+  clients busy at once use about k/(k+1) of the threads while their
+  requests wait (11 of 16 for two, 14 for five). If one client needs more,
+  give the pool more threads. A program whose load is one big client of
+  its own (a job runner behind one key) gives it no client key
+  (`PoolClaim::shared()`), and then nothing is held back. An IPv6 address
+  counts by its /64; its /48 may hold half the places and run three times
+  what one client may; IPv4-mapped and NAT64 addresses count as IPv4. With no address to trust (a Unix
   socket, FastCGI, any address on this machine) no share applies; a program
   behind such a door gives its own key through `Gate::pool_claim`, from the
   address its front hands on.
@@ -50,16 +55,21 @@ Slow handlers no longer hold up other requests.
   it knows (a returning browser, say) with its account. A quarter more
   places, on top of the pool's own, wait only for vouched requests: one
   per account at a time, and at most a quarter of them per client (a /48
-  half), so many accounts from one place cannot take them all. A vouched
-  request starts at the next free thread, ahead of every other request
-  except one after every three vouched starts, so others still get in. From
+  half), so many accounts from one place cannot take them all. Vouched
+  requests are counted apart from their client's others, so neither holds
+  the other back, and they go ahead of every other request except one
+  after every three vouched starts, so others still get in. From
   4 threads up one thread is kept for vouched requests once the pool has
   seen one. The default counts by address and vouches for no one; existing
   gates need no change.
 - A full pool answers 503 with `Retry-After: 1` at once, with the event
-  code `pool.busy`. Requests nobody waits for any more (the reply deadline
-  passed, the client left and it was noticed) give their places back within
-  10 ms, without a free thread or a new request.
+  code `pool.busy`. Before it does, it looks for requests nobody waits for
+  any more (the reply deadline passed, the client left and it was noticed)
+  through the whole line, at most once a millisecond, so they cost no
+  refusal. Otherwise they give their places back within a second, without
+  a free thread or a new request. The line is meant for up to about 640
+  waiting requests per pool, since choosing the next one looks through
+  those waiting.
 - `Gate::pool_needs(class)`: the fewest threads a pool needs for the
   gate's own work (checks that wait inside a cap of their own). `build`
   refuses an app whose routes use a smaller pool, so the mistake shows at
@@ -77,7 +87,8 @@ Slow handlers no longer hold up other requests.
   `Send + Sync + 'static`.
 - Which class to pick: `Cpu` for work that computes without bound, `Io`
   for work that waits, including work that computes only behind a cap of
-  its own that may make it wait.
+  its own that may make it wait. Work shorter than about 50 µs stays
+  inline, unmarked: the hand-off to a pool costs more than it saves.
 - A client that leaves while its request waits for a pool thread may not
   be noticed before the reply's deadline, so its handler may still run;
   its answer is dropped and its place comes back.

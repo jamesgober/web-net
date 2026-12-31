@@ -652,7 +652,9 @@ assert_eq!(r.text(), "report");
 - **Which class**: `Cpu` for work that computes without bound (rendering a
   large report, resizing an image), `Io` for work that waits (a database,
   another service), including work that computes only behind a cap of its
-  own that may make it wait, since a waiting thread costs little.
+  own that may make it wait, since a waiting thread costs little. Work
+  shorter than about 50 µs belongs inline, unmarked: the hand-off to a pool
+  and back costs more than it saves.
 - **Before the queue**: the gate, the route's rules, the checkpoint and the
   CSRF check run on the worker, so a refused request never takes a place.
   The checkpoint is asked again on the pool thread before the hooks, so a
@@ -665,14 +667,23 @@ assert_eq!(r.text(), "report");
   usually holds, and by its /48, which one customer often holds and which
   may hold half. IPv4-mapped and NAT64 (`64:ff9b::/96`) addresses count as
   IPv4. A key from `PoolClaim::key` never counts as an address.
-- **Fair threads**: while others wait, a client runs at most a quarter of
-  the threads (a /48 half). Past that share it may use more only while a
-  quarter of the threads open to everyone stays free afterwards, so a
-  request from someone else always finds a thread. With the default 16
-  `Io` threads one address alone runs at most 12 (11 once a thread is kept
-  for vouched requests). With 2 threads it runs one at a time. With 1
-  thread nothing runs side by side, so fairness is only about who goes
-  next.
+- **Fair threads**: a request starts only while its client runs fewer
+  requests than threads stand idle, and its /48 fewer than three times
+  that. So threads are always left for whoever comes next. With the default
+  16 `Io` threads one address alone runs at most 8, a second busy one then
+  4, then 2, 1 and 1: five busy addresses fill the pool (four once a thread
+  is kept for vouched requests). With 40 threads it takes six. With 2
+  threads an address runs one at a time; with 1 thread nothing runs side by
+  side, so fairness is only about who goes next. Among the requests that
+  may start, the oldest goes first.
+- **The price**: a few clients that are busy at the same time use about
+  k/(k+1) of the threads while their requests wait: of 16 threads, 8 for
+  one, 11 for two, 12 for three, 14 for five; of 40, 20 for one and 34 for
+  five. The idle threads are what lets the next client in at once. If one
+  client needs more, give the pool more threads. A program whose load is
+  one big client of its own (a job runner behind one key) gives it no
+  client key, `PoolClaim::shared()` in its gate's `pool_claim`, and then
+  nothing is held back.
 - **Behind a door with no address**: on a Unix socket, behind FastCGI, or
   from any address on this machine (a proxy here that names no client),
   every request looks alike, so no share applies and the pool takes
@@ -686,11 +697,11 @@ assert_eq!(r.text(), "report");
   (`PoolClaim::kept_for(account)`). An account holds at most one at a time,
   and a client at most a quarter of them (a /48 half), so a thousand
   accounts from one place hold no more than one place would; they also
-  count against that client's share of the threads. Past its kept places a
-  vouched request counts like any other. A vouched request starts at the
-  next free thread, ahead of every request that is not vouched, except
-  that after three vouched starts in a row one other request goes first,
-  if one waits. So with one thread it waits for the running handler, the
+  count apart from that client's other requests when threads are shared,
+  so neither holds the other back. Past its kept places a vouched request
+  counts like any other. A vouched request that may start goes ahead of
+  every request that is not vouched, except that after three vouched
+  starts in a row one other request goes first, if one waits. So with one thread it waits for the running handler, the
   vouched requests ahead of it, and one other request for every three of
   them, plus one. From 4 threads up one thread takes only vouched requests
   once the pool has seen one; the very first may wait for one handler. A
@@ -702,7 +713,10 @@ assert_eq!(r.text(), "report");
   `Cpu` pool has 2 threads and 6 places, so one address (an office behind
   one address too) holds 2 at a time: size the pool for pages that load
   several marked resources at once.
-- **Sizes**: a pool takes up to 65,536 places, but serve-net parks at most
+- **Sizes**: the line is meant for up to about 640 waiting requests per
+  pool: choosing the next one looks through those waiting, about 15 µs at
+  640 and 100 µs at 4,096 on a desktop machine, with the pool's lock held.
+  A pool takes up to 65,536 places, but serve-net parks at most
   4,096 deferred requests per worker by default and answers 503 past that.
   Each waiting request holds a copy of its body (up to serve-net's body
   limit, 1 MiB by default).
@@ -715,9 +729,11 @@ assert_eq!(r.text(), "report");
 - **Nobody waiting**: a job whose reply deadline passed or whose server is
   stopping does not run. A client that leaves while its request waits may
   not be noticed before the reply's deadline, so its handler may still
-  run; its answer is dropped and its place comes back. Requests nobody
-  waits for any more give their places back within 10 ms, without a free
-  thread or a new request. A stop waits for running handlers until the
+  run; its answer is dropped and its place comes back. Before a 503 the
+  pool looks through the whole line for requests nobody waits for any more
+  (at most once a millisecond), so they cost no refusal; otherwise their
+  places come back within a second, without a free thread or a new
+  request. A stop waits for running handlers until the
   drain time. A running handler keeps what the app holds alive until it
   ends.
 - **Calling your own app**: a handler that asks its own app for a page on

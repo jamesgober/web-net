@@ -223,10 +223,11 @@ fn test_one_address_cannot_hold_every_thread_of_the_default_io_pool() {
             c
         })
         .collect();
-    // One address alone runs 12 of the 16 threads: a quarter stays free.
-    door.wait_inside(12);
+    // One address alone runs 8 of the 16 threads: it starts a job only
+    // while it runs fewer than stand idle.
+    door.wait_inside(8);
     sleep(MS * 100);
-    assert_eq!(door.inside.load(SeqCst), 12, "four threads stay free");
+    assert_eq!(door.inside.load(SeqCst), 8, "eight threads stay free");
     let mut other = Http::new(a);
     other.0.set_read_timeout(Some(MS * 1500)).unwrap();
     let asked = Instant::now();
@@ -239,7 +240,7 @@ fn test_one_address_cannot_hold_every_thread_of_the_default_io_pool() {
     s.drain(Duration::from_secs(2));
     assert_eq!(
         got, 200,
-        "another client was served while one address held 12 threads"
+        "another client was served while one address held 8 threads"
     );
     assert!(took < MS * 500, "answered at once, not after {took:?}");
 }
@@ -1284,4 +1285,21 @@ fn test_a_marked_route_keeps_its_checks_and_is_not_reported_keepable() {
     assert!(matches!(*f.1.lock().unwrap(), Some(crate::Cacheable::No)));
     let a = |s: &str| PoolClaim::address(s.parse().unwrap());
     assert_eq!(a("::ffff:203.0.113.5"), a("203.0.113.5"));
+}
+
+/// The place goes back before the answer leaves: no reply is handed over
+/// by a thread that still holds its job's place.
+#[test]
+fn test_the_place_goes_back_before_the_reply_is_handed_over() {
+    let _alone = alone();
+    let app = quick(App::builder().pool(WorkClass::Cpu, 2, 4), WorkClass::Cpu)
+        .build()
+        .unwrap();
+    let s = server(app, Limits::new());
+    let mut c = Http::new(s.local_addr().unwrap());
+    for _ in 0..50 {
+        assert_eq!(c.ask("/fast", "198.51.100.1", "").0, 200);
+    }
+    s.drain(Duration::from_secs(2));
+    assert_eq!(crate::pool::HANDED_OVER_HOLDING.load(SeqCst), 0);
 }
