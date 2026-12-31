@@ -1303,3 +1303,85 @@ fn test_the_place_goes_back_before_the_reply_is_handed_over() {
     s.drain(Duration::from_secs(2));
     assert_eq!(crate::pool::HANDED_OVER_HOLDING.load(SeqCst), 0);
 }
+
+/// A vouched browser at the address of a busy client, through the whole
+/// server, while that client runs 8 of the 16 threads.
+#[test]
+fn test_a_vouched_browser_at_a_busy_address_starts() {
+    let _alone = alone();
+    let door = Arc::new(Door::default());
+    let d = Arc::clone(&door);
+    let app = quick(App::with_gate(Known), WorkClass::Io)
+        .route(
+            get("/slow", move |cx| {
+                d.pass();
+                cx.text(200, "slow")
+            })
+            .public()
+            .work(WorkClass::Io),
+        )
+        .build()
+        .unwrap();
+    let s = server(app, Limits::new());
+    let a = s.local_addr().unwrap();
+    let mut held: Vec<Http> = (0..12)
+        .map(|_| {
+            let mut c = Http::new(a);
+            c.send(req("/slow", "198.51.100.1", "").as_bytes());
+            c
+        })
+        .collect();
+    door.wait_inside(8);
+    let ask = |ip: &str, known: &str| {
+        let mut c = Http::new(a);
+        c.0.set_read_timeout(Some(MS * 1500)).unwrap();
+        c.ask("/fast", ip, known).0
+    };
+    let same = ask("198.51.100.1", "X-Known: 7\r\n");
+    let elsewhere = ask("203.0.113.9", "X-Known: 8\r\n");
+    door.set(true);
+    for c in &mut held {
+        assert_eq!(c.reply().0, 200);
+    }
+    s.drain(Duration::from_secs(2));
+    assert_eq!((same, elsewhere), (200, 200));
+}
+
+/// Two busy addresses run 12 of the default 16 `Io` threads; a third is
+/// answered.
+#[test]
+fn test_a_third_address_is_answered_while_two_are_busy() {
+    let _alone = alone();
+    let door = Arc::new(Door::default());
+    let d = Arc::clone(&door);
+    let app = quick(App::builder(), WorkClass::Io)
+        .route(
+            get("/slow", move |cx| {
+                d.pass();
+                cx.text(200, "slow")
+            })
+            .work(WorkClass::Io),
+        )
+        .build()
+        .unwrap();
+    let s = server(app, Limits::new());
+    let a = s.local_addr().unwrap();
+    let mut held = vec![];
+    for (ip, n, inside) in [("198.51.100.1", 12, 8), ("198.51.100.2", 4, 12)] {
+        for _ in 0..n {
+            let mut c = Http::new(a);
+            c.send(req("/slow", ip, "").as_bytes());
+            held.push(c);
+        }
+        door.wait_inside(inside);
+    }
+    let mut c = Http::new(a);
+    c.0.set_read_timeout(Some(MS * 1500)).unwrap();
+    let got = c.ask("/fast", "203.0.113.9", "").0;
+    door.set(true);
+    for c in &mut held {
+        assert_eq!(c.reply().0, 200);
+    }
+    s.drain(Duration::from_secs(2));
+    assert_eq!(got, 200);
+}

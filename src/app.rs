@@ -1170,9 +1170,10 @@ impl<G: Gate, E: Render> Builder<G, E> {
     /// (threads and queue together), counted by the client address or by the
     /// gate's own key ([`Gate::pool_claim`](crate::Gate::pool_claim)). A
     /// request starts only while its client runs fewer requests than threads
-    /// stand idle (a /48 three times that), so threads are left for whoever
-    /// comes next: of 16 threads one address alone runs at most 8, a second
-    /// 4, then 2, 1 and 1. A few clients busy at once use about k/(k+1) of
+    /// stand idle (a /48 three times that), so, from 2 threads up, one busy
+    /// client leaves threads for the next: of 16 threads one address alone
+    /// runs at most 8 requests that are not vouched, a second 4, then 2, 1
+    /// and 1. A few clients busy at once use about k/(k+1) of
     /// the threads while their requests wait; give the pool more threads if
     /// one client needs more, or, for one big client of the program's own,
     /// no client key at all ([`PoolClaim::shared`](crate::PoolClaim::shared)).

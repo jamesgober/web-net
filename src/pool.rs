@@ -558,7 +558,7 @@ impl State {
     /// Takes out the jobs nobody waits for any more: the oldest of each
     /// line, or with `all` every one.
     /// Gives the place of a job nobody waits for back now, under the lock
-    /// that took it off the line: a refusal never sees neither.
+    /// that took it off the line.
     fn retire(&mut self, mut w: Waiting) -> Waiting {
         if let Holder::Fair { claim, .. } = &w.place.0 {
             let claim = *claim;
@@ -568,6 +568,9 @@ impl State {
         w
     }
 
+    /// Takes jobs nobody waits for off the line, the front or all of it,
+    /// with their places given back: a refusal never sees neither the job
+    /// nor its place.
     fn sweep(&mut self, all: bool) -> Vec<Waiting> {
         let mut dead = Vec::new();
         for line in [&mut self.vouched, &mut self.open] {

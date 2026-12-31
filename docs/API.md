@@ -669,10 +669,12 @@ assert_eq!(r.text(), "report");
   IPv4. A key from `PoolClaim::key` never counts as an address.
 - **Fair threads**: a request starts only while its client runs fewer
   requests than threads stand idle, and its /48 fewer than three times
-  that. So threads are always left for whoever comes next. With the default
-  16 `Io` threads one address alone runs at most 8, a second busy one then
-  4, then 2, 1 and 1: five busy addresses fill the pool (four once a thread
-  is kept for vouched requests). With 40 threads it takes six. With 2
+  that. So, from 2 threads up, one busy client leaves threads for the next.
+  With the default 16 `Io` threads one address alone runs at most 8, a
+  second busy one then 4, then 2, 1 and 1: five busy addresses fill the
+  pool (four once a thread is kept for vouched requests). With 40 threads
+  it takes six. Vouched requests come on top: with them one address can
+  reach 12 of the 16, and in a pool of 2 or 3 threads all of them. With 2
   threads an address runs one at a time; with 1 thread nothing runs side by
   side, so fairness is only about who goes next. Among the requests that
   may start, the oldest goes first.
@@ -683,7 +685,12 @@ assert_eq!(r.text(), "report");
   client needs more, give the pool more threads. A program whose load is
   one big client of its own (a job runner behind one key) gives it no
   client key, `PoolClaim::shared()` in its gate's `pool_claim`, and then
-  nothing is held back.
+  nothing is held back: such a client can take every thread from the
+  others. When others keep every thread busy, a client runs one request
+  at a time (a /48 three): its next one waits until that one ends, even if
+  newer requests of others start, and gets 503 at its reply deadline if
+  that takes too long. So keep very long handlers out of a pool that many
+  people behind one address share, or vouch for the people you know.
 - **Behind a door with no address**: on a Unix socket, behind FastCGI, or
   from any address on this machine (a proxy here that names no client),
   every request looks alike, so no share applies and the pool takes
@@ -731,9 +738,9 @@ assert_eq!(r.text(), "report");
   not be noticed before the reply's deadline, so its handler may still
   run; its answer is dropped and its place comes back. Before a 503 the
   pool looks through the whole line for requests nobody waits for any more
-  (at most once a millisecond), so they cost no refusal; otherwise their
-  places come back within a second, without a free thread or a new
-  request. A stop waits for running handlers until the
+  (at most once a millisecond), so they hardly ever cost a refusal;
+  otherwise their places come back within about a second, without a free
+  thread or a new request. A stop waits for running handlers until the
   drain time. A running handler keeps what the app holds alive until it
   ends.
 - **Calling your own app**: a handler that asks its own app for a page on

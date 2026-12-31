@@ -272,7 +272,7 @@ fn test_random_steps_follow_the_rule_and_every_job_starts_once() {
     }
 }
 
-/// "so a request from someone else always finds a thread" (docs/API.md).
+/// Two busy clients leave a thread for a third.
 #[test]
 fn test_a_third_client_finds_a_thread() {
     let mut sim = Sim::new(16, 80);
@@ -1039,4 +1039,119 @@ fn test_gone_jobs_make_room_and_never_start() {
     until("the hidden one is found", || w.counts().3 == 1);
     assert!(t.elapsed() < MS * 2500);
     log.open.store(true, SeqCst);
+}
+
+/// Every way a gone job leaves the line gives its place back once, and
+/// never later than it left: seen under the lock, places held by the line,
+/// by running jobs and by nobody else.
+#[test]
+fn test_a_job_off_the_line_never_still_holds_its_place() {
+    let w = Arc::new(Work::new("web-net-io", 2, 40));
+    let log = Arc::new(Log::default());
+    let stop = Arc::new(AtomicBool::new(false));
+    let look = {
+        let (w, stop) = (Arc::clone(&w), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let mut n = 0u64;
+            while !stop.load(SeqCst) {
+                let s = w.shared.lock();
+                // Each place is one asked for and not yet in line (one at a
+                // time here), one in line, or one running.
+                let held = s.general + s.kept;
+                let known = s.vouched.len() + s.open.len() + s.busy;
+                assert!(
+                    held >= known && held <= known + 1,
+                    "{held} places, {known} jobs"
+                );
+                n += 1;
+                drop(s);
+                std::thread::yield_now();
+            }
+            n
+        })
+    };
+    let mut r = Rng(21);
+    let mut left = vec![];
+    for i in 0..1200usize {
+        let account = (r.below(3) == 0).then(|| r.below(30) as u128);
+        if let Some(g) = put(&w, &log, i * 7, r.below(9) as u128, account, 300) {
+            left.push(g);
+        }
+        if r.below(2) == 0 && !left.is_empty() {
+            let at = r.below(left.len());
+            left.swap_remove(at).store(true, SeqCst);
+        }
+        if i % 16 == 0 {
+            std::thread::sleep(MS);
+        }
+    }
+    until("all back", || w.counts() == (0, 0, 0, 0, 0));
+    stop.store(true, SeqCst);
+    assert!(look.join().unwrap() > 0);
+}
+
+/// Two gone jobs found in one look whose drops both panic: each is caught on
+/// its own (caught together, the second would end the whole process).
+#[test]
+fn test_two_panicking_drops_in_one_look_end_nothing() {
+    struct Bad(Arc<AtomicBool>);
+    impl Task for Bad {
+        fn is_gone(&self) -> bool {
+            self.0.load(SeqCst)
+        }
+        fn run(self: Box<Self>, _: Held) {}
+    }
+    impl Drop for Bad {
+        fn drop(&mut self) {
+            panic!("a drop panics");
+        }
+    }
+    let w = Work::new("web-net-io", 1, 4);
+    let log = Arc::new(Log::default());
+    log.hold.store(true, SeqCst);
+    put(&w, &log, 0, 1, None, 0);
+    until("one runs", || w.counts().4 == 1);
+    let gone = Arc::new(AtomicBool::new(false));
+    for n in 2..5 {
+        let place = w.place_for(Some(key(n)), None, None).unwrap();
+        w.run(place, Box::new(Bad(Arc::clone(&gone))));
+    }
+    gone.store(true, SeqCst);
+    assert!(w.place_for(Some(key(9)), None, None).is_some());
+    log.open.store(true, SeqCst);
+    until("all back", || w.counts() == (0, 0, 0, 0, 0));
+}
+
+/// The hand-off alone: a place, the line, a thread's start and a wake-up
+/// back, one job at a time. Release build, by hand:
+/// `cargo test --release --lib measure_a_hand_off -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement, run by hand in a release build"]
+fn measure_a_hand_off() {
+    struct Ping(std::sync::mpsc::SyncSender<()>);
+    impl Task for Ping {
+        fn is_gone(&self) -> bool {
+            false
+        }
+        fn run(self: Box<Self>, held: Held) {
+            drop(held);
+            let _ = self.0.send(());
+        }
+    }
+    let w = Work::new("web-net-io", 16, 80);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut took: Vec<Duration> = (0..20_000)
+        .map(|_| {
+            let t = Instant::now();
+            let place = w.place_for(Some(key(1)), None, None).unwrap();
+            w.run(place, Box::new(Ping(tx.clone())));
+            rx.recv().unwrap();
+            t.elapsed()
+        })
+        .collect();
+    took.sort_unstable();
+    eprintln!(
+        "hand-off and back: median {:?}, 99 in 100 {:?}",
+        took[10_000], took[19_800]
+    );
 }

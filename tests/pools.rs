@@ -920,7 +920,9 @@ fn test_a_thousand_vouched_accounts_from_one_address_leave_a_kept_place() {
             if taken.len() == 1 {
                 started.recv_timeout(Duration::from_secs(10)).unwrap();
             } else {
-                std::thread::sleep(Duration::from_millis(100));
+                // Long enough for the request to take its place on a busy
+                // machine.
+                std::thread::sleep(Duration::from_millis(500));
             }
         } else {
             let status = client.get(

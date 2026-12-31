@@ -37,19 +37,21 @@ Slow handlers no longer hold up other requests.
 - Pools are fair, in places and in threads. No client holds more than a
   quarter of a pool's places, counted by the client address serve-net
   trusts. A request starts only while its client runs fewer requests than
-  threads stand idle, so threads are always left for whoever comes next.
-  With the default 16 `Io` threads one address alone runs at most 8; a
-  second busy one then gets 4, a third 2, then 1 and 1. The price: a few
+  threads stand idle, so, from 2 threads up, one busy client leaves
+  threads for the next. With the default 16 `Io` threads one address alone
+  runs at most 8; a second busy one then gets 4, a third 2, then 1 and 1.
+  Vouched requests come on top: with them one address can reach 12 of the
+  16, and in a pool of 2 or 3 threads all of them. The price: a few
   clients busy at once use about k/(k+1) of the threads while their
   requests wait (11 of 16 for two, 14 for five). If one client needs more,
   give the pool more threads. A program whose load is one big client of
   its own (a job runner behind one key) gives it no client key
   (`PoolClaim::shared()`), and then nothing is held back. An IPv6 address
   counts by its /64; its /48 may hold half the places and run three times
-  what one client may; IPv4-mapped and NAT64 addresses count as IPv4. With no address to trust (a Unix
-  socket, FastCGI, any address on this machine) no share applies; a program
-  behind such a door gives its own key through `Gate::pool_claim`, from the
-  address its front hands on.
+  what one client may; IPv4-mapped and NAT64 addresses count as IPv4. With
+  no address to trust (a Unix socket, FastCGI, any address on this machine)
+  no share applies; a program behind such a door gives its own key through
+  `Gate::pool_claim`, from the address its front hands on.
 - `Gate::pool_claim` and `PoolClaim` (`of`, `address`, `key`, `shared`,
   `kept_for`): a gate can count clients its own way and vouch for a request
   it knows (a returning browser, say) with its account. A quarter more
@@ -65,9 +67,9 @@ Slow handlers no longer hold up other requests.
 - A full pool answers 503 with `Retry-After: 1` at once, with the event
   code `pool.busy`. Before it does, it looks for requests nobody waits for
   any more (the reply deadline passed, the client left and it was noticed)
-  through the whole line, at most once a millisecond, so they cost no
-  refusal. Otherwise they give their places back within a second, without
-  a free thread or a new request. The line is meant for up to about 640
+  through the whole line, at most once a millisecond, so they hardly ever
+  cost a refusal. Otherwise they give their places back within about a
+  second, without a free thread or a new request. The line is meant for up to about 640
   waiting requests per pool, since choosing the next one looks through
   those waiting.
 - `Gate::pool_needs(class)`: the fewest threads a pool needs for the
