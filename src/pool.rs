@@ -49,7 +49,7 @@ pub(crate) const SWEEP: Duration = Duration::from_millis(10);
 const FULL_SWEEP: Duration = Duration::from_secs(1);
 
 /// The shortest time between two looks over the whole line before a
-/// refusal, so a flood of refused requests cannot make them dear.
+/// refusal, so many refusals in a row cannot make them dear.
 const REFUSAL_SWEEP: Duration = Duration::from_millis(1);
 
 /// Drops jobs nobody waits for any more, each on its own: one whose drop
@@ -1354,7 +1354,7 @@ mod tests {
 
     /// Queues `jobs` jobs from four callers, each job from a client of its
     /// own, waiting for a place when the pool is full; returns when all ran.
-    fn flood(work: &Arc<Work>, jobs: usize) {
+    fn fill_with_jobs(work: &Arc<Work>, jobs: usize) {
         let done = Arc::new(AtomicUsize::new(0));
         let callers: Vec<_> = (0..4u128)
             .map(|c| {
@@ -1385,7 +1385,7 @@ mod tests {
         // turns of the lock per job, and a few for the sweeper and threads
         // that find nothing to do.
         let work = Arc::new(Work::new("web-net-io", 16, 4_000));
-        flood(&work, 4_000);
+        fill_with_jobs(&work, 4_000);
         let locks = work.shared.locks.load(Ordering::Relaxed);
         eprintln!("{locks} turns of the line lock for 4,000 jobs");
         assert!(
@@ -1404,7 +1404,7 @@ mod tests {
             let work = Arc::new(Work::new("web-net-io", 16, 65_536));
             let jobs = 1_000_000;
             let start = Instant::now();
-            flood(&work, jobs);
+            fill_with_jobs(&work, jobs);
             let took = start.elapsed();
             let locks = work.shared.locks.load(Ordering::Relaxed);
             let waited = work.shared.contended.load(Ordering::Relaxed);
